@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Mo. 30 Nov. 2026 12:24:45 CET
+// Last Modified: Mi. 16 Dez. 2026 23:35:16 CET
 // Filename:      min/humlib.h
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.h
 // Syntax:        C++11
@@ -6254,6 +6254,10 @@ class Tool_autocadence : public HumTool {
 		void        identifySuspensionsAndAgents(HumdrumFile& infile);
 		std::string sortUniqueChars            (const std::string& input);
 		void        fillInMajorMinor           (HumdrumFile& infile);
+		void        prepareTriad               (HumdrumFile& infile, int line);
+		const std::string& getTriadRoot        (HumdrumFile& infile, int line);
+		const std::string& getTriadQuality     (HumdrumFile& infile, int line);
+		void        prepareMeasureNumbers      (HumdrumFile& infile);
 		bool        getPhrygian                (HumdrumFile& infile, int index);
 		int         getSignedSemitoneHarmonic  (HTp lower, HTp upper);
 		std::string getIntervalName            (const std::string& b40);
@@ -6267,6 +6271,31 @@ class Tool_autocadence : public HumTool {
 		void        prepareMensurationChanges  (HumdrumFile& infile);
 		void        preparePlineAttacks        (HumdrumFile& infile);
 		void        prepareMetricPositions     (HumdrumFile& infile);
+		void        preparePlagalCadences      (HumdrumFile& infile);
+		bool        hasPlagalBassLeap          (int eventIndex);
+		bool        hasPlagalSectionEnd        (HumdrumFile& infile, int eventIndex,
+		                                        int firstLine);
+		void        markPlagalSlices           (HumdrumFile& infile, int eventIndex,
+		                                        int firstLine);
+		bool        isSliceTriad               (HumdrumFile& infile, int line);
+		bool        isSectionBreakLine         (HumdrumFile& infile, int line);
+		int         findSliceWindowStart       (HumdrumFile& infile, int firstLine);
+		bool        buildTriadSlices           (HumdrumFile& infile, int startLine,
+		                                        HumNum stopTime);
+		void        assignSliceBass            (void);
+		int         getPlagalArrivalLine       (HumdrumFile& infile, int k,
+		                                        bool lastSliceQ);
+		bool        isPlagalArrival            (int index);
+		void        prepareTerminalLong        (HumdrumFile& infile);
+		bool        hasTerminalLongBass        (HumdrumFile& infile, int line,
+		                                        unsigned long long voices, int pc);
+		bool        hasBassSectionEnd          (HumdrumFile& infile, int line,
+		                                        unsigned long long voices, int pc);
+		int         getPitchClassMask          (HumdrumFile& infile, int index);
+		bool        hasSectionBreak            (HumdrumFile& infile, int endLine);
+		bool        isDoubleBarline            (HumdrumFile& infile, int index);
+		bool        hasSectionBreakBetween     (HumdrumFile& infile, int startLine,
+		                                        int endLine);
 		bool        meetsCadenzeSempliciCriteria (HumdrumFile& infile, int index);
 		double      getCadenzeSempliciStrength (HumdrumFile& infile, int index,
 		                                        const std::string& cvflabel);
@@ -6284,7 +6313,7 @@ class Tool_autocadence : public HumTool {
 		bool        hasIncorrectBassizans      (int index);
 		bool        hasClosingVoicesAtArrival  (int index);
 		bool        hasNoEnsuingSuspension     (HumdrumFile& infile, int index);
-		bool        hasPreviousMajorSonority   (int index);
+		bool        hasPreviousMajorSonority   (HumdrumFile& infile, int index);
 		bool        hasLeadingToneToRoot       (HumdrumFile& infile, int index);
 		int         arrivalRootPitchClass      (HumdrumFile& infile, int index);
 		bool        isUppercaseRootObservation (const std::string& root);
@@ -6425,7 +6454,7 @@ class Tool_autocadence : public HumTool {
 		bool m_repeatQ                  = false; // -r: allow repeated notes
 		bool m_infoQ                    = false; // -i print info only
 		bool m_tableQ                   = false; // -t: print cadence-type count table
-		int  m_authenticLabels          = 1;     // -a: Authentic cadence label mode (0-4, default 1; 0 = skip semplici analysis)
+		int  m_authenticLabels          = 1;     // -a: Authentic cadence label mode (0-4, default 1; 0 = skip semplici and plagal analyses)
 		bool m_fileQ                    = false; // -f print filename info
 		bool m_lastQ                    = false;  // -L
 		bool m_markupQ                  = false; // -M
@@ -6441,8 +6470,54 @@ class Tool_autocadence : public HumTool {
 		std::string m_suspensionColor  = "crimson";
 		std::stringstream m_info;
 		std::string m_lastMelColor     = "limegreen";
+		// Triad analysis for each line (getTriadicQuality()).  Lines are
+		// analyzed when first needed, so read them with getTriadRoot() and
+		// getTriadQuality(), never directly.
 		std::vector<std::string> m_quality;
 		std::vector<std::string> m_root;
+		std::vector<bool> m_triadDone;
+		std::map<std::string, bool> m_triadOptions;
+
+		// m_bassEvents: notes of the synthetic lowest line from extremis
+		// (rests left out), used for Plagal detection.
+		struct BassEvent {
+			int    line = -1; // line where the note is attacked
+			HumNum start;  // start time in quarter notes from start of piece
+			HumNum end;    // end time in quarter notes from start of piece
+			int    pc = 0; // pitch class (C=0)
+			unsigned long long voices = 0; // tracks of the real voices sounding it (bit = track)
+		};
+		std::vector<BassEvent> m_bassEvents;
+
+		// m_plagalArrival: true on the line where a Plagal cadence arrives.
+		std::vector<bool> m_plagalArrival;
+
+		// TriadSlice: a run of sonorities with the same triad, used for
+		// Plagal detection (see preparePlagalCadences()).
+		struct TriadSlice {
+			int    startLine = -1;
+			int    endLine   = -1;    // line that ends the slice (line count at end of piece)
+			std::string root;         // --root token, such as "F" (major) or "g" (minor)
+			int    rootPc    = -1;
+			std::string quality;      // "M", "m", "d" (diminished) or "A" (augmented)
+			bool   majorQ    = true;
+			bool   sectionEndQ = false; // ended by a double barline or section label
+			HumNum start;
+			HumNum end;
+			std::vector<HumNum> bassDur = std::vector<HumNum>(12, 0); // bass time per pitch class
+			// Real voices (track bits) that sound each bass pitch class.
+			std::vector<unsigned long long> bassVoices = std::vector<unsigned long long>(12, 0);
+			int    startBassPc = -1;      // bass note sounding where the slice starts
+			unsigned long long startBassVoices = 0;
+			int    startBassLine = -1;    // where that bass note was attacked
+			HumNum startBassTime;
+			int    mainBassPc = -1;
+		};
+		// m_slices: the triad slices around the current Plagal candidate.
+		std::vector<TriadSlice> m_slices;
+
+		// m_terminalLong: **kern signifier for terminal longs (from RDF).
+		std::string m_terminalLong;
 		bool m_foundEmpytTriad = false;
 		bool m_hasTriadColor = false;
 		bool m_removeWeakQ = false;
@@ -10818,6 +10893,7 @@ class Tool_musicxml2hum : public HumTool {
 		bool VoiceDebugQ;
 		bool m_recipQ        = false;
 		bool m_stemsQ        = false;
+		bool m_debugQ        = false;
 		int  m_slurabove     = 0;
 		int  m_slurbelow     = 0;
 		int  m_staffabove    = 0;

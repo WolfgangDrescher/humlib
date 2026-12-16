@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Mo. 30 Nov. 2026 12:24:45 CET
+// Last Modified: Mi. 16 Dez. 2026 23:35:16 CET
 // Filename:      min/humlib.cpp
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.cpp
 // Syntax:        C++11
@@ -12452,7 +12452,8 @@ int  HumGrid::getPartCount(void) {
 		return 0;
 	}
 
-	return (int)this->at(0)->back()->size();
+	int count = (int)this->at(0)->back()->size();
+	return count;
 }
 
 
@@ -12462,6 +12463,7 @@ int  HumGrid::getPartCount(void) {
 // HumGrid::getStaffCount -- Get the number of staves in a
 //    given part.  Most parts will be single staff, but grand staff
 //    parts with have two staves.  Organ may have 3 staves.
+// cerr << this->size() =  array of measures
 //
 
 int HumGrid::getStaffCount(int partindex) {
@@ -12473,8 +12475,9 @@ int HumGrid::getStaffCount(int partindex) {
 		return 0;
 	}
 
-	// return (int)this->at(0)->front()->at(partindex)->size();
-	return (int)this->at(0)->back()->at(partindex)->size();
+	// int count = (int)this->at(0)->back()->at(partindex)->size();
+	int count = (int)this->at(0)->front()->at(partindex)->size();
+	return count;
 }
 
 
@@ -61528,7 +61531,7 @@ Tool_autocadence::Tool_autocadence(void) {
 	define("count|match-count=b",        "Return number of cadence formulas that match");
 	define("i|info=b",                   "Show only information not score");
 	define("t|cadence-table=b",          "Show a table of the counts of each cadence label");
-	define("a|authentic-labels=i:1",     "Authentic strength labels (default 1): 0=skip semplici, 1=text, 2=text+attenuated, 3=decimal, 4=decimal+attenuated");
+	define("a|authentic-labels=i:1",     "Authentic strength labels (default 1): 0=skip semplici/plagal, 1=text, 2=text+attenuated, 3=decimal, 4=decimal+attenuated");
 
 	define("M|analytic-markup|markup=b", "Show melodic interval to last note");
 	define("L|last-melody=b",            "Show melodic interval to last note");
@@ -61666,7 +61669,7 @@ void Tool_autocadence::processFile(HumdrumFile& infile) {
 	if (!m_deferTableQ) {
 		m_cadenceTypeCounts.clear();
 	}
-	m_barnum = infile.getMeasureNumbers();
+	prepareMeasureNumbers(infile);
 	m_root.resize(infile.getLineCount());
 
 	fillInLastMelodicInterval(infile);
@@ -61712,9 +61715,16 @@ void Tool_autocadence::processFile(HumdrumFile& infile) {
 		}
 	}
 
+	m_plagalArrival.clear();
 	if (m_authenticLabels != 0) {
 		prepareCadenzeSempliciAnalyses(infile);
+		// Uses the extremis bass line prepared above.
+		preparePlagalCadences(infile);
 	}
+
+	// -i: info lines of earlier input files (all output is printed after
+	// the last file, so they must survive this file's score output).
+	string previousInfo = m_infoQ ? m_humdrum_text.str() : "";
 
 	// markup score with matches and CVF
 	markupScore(infile);
@@ -61734,7 +61744,7 @@ void Tool_autocadence::processFile(HumdrumFile& infile) {
 
 	if (m_infoQ) {
 		m_humdrum_text.str("");
-		m_humdrum_text << m_info.str();
+		m_humdrum_text << previousInfo << m_info.str();
 	}
 
 }
@@ -61742,40 +61752,108 @@ void Tool_autocadence::processFile(HumdrumFile& infile) {
 
 //////////////////////////////
 //
-// Tool_autocadence::fillInMajorMinor --
+// Tool_autocadence::prepareMeasureNumbers -- Measure number of each line
+//     (for -i).  A barline without a number (some scores number only the
+//     first barline) is counted as the previous measure number plus one.
+//     Lines before the first barline are -1.
+//
+
+void Tool_autocadence::prepareMeasureNumbers(HumdrumFile& infile) {
+	m_barnum.assign(infile.getLineCount(), -1);
+	int current = -1;
+	for (int i=0; i<infile.getLineCount(); i++) {
+		if (infile[i].isBarline()) {
+			int number = infile.getMeasureNumber(i);
+			if (number >= 0) {
+				current = number;
+			} else {
+				current = (current < 0) ? 1 : current + 1;
+			}
+		}
+		m_barnum[i] = current;
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::fillInMajorMinor -- Set up the triad analysis of the
+//     file.  --root and -q print every line, so all lines are analyzed now.
+//     Otherwise each line is analyzed when first read with getTriadRoot()
+//     or getTriadQuality(), since only a few places need it (Plagal
+//     candidates and the Cadenze Semplici major-sonority test).
 //
 
 void Tool_autocadence::fillInMajorMinor(HumdrumFile& infile) {
+	m_root.assign(infile.getLineCount(), "");
+	m_quality.assign(infile.getLineCount(), "");
+	m_triadDone.assign(infile.getLineCount(), false);
 
-	m_root.resize(infile.getLineCount());
-	m_quality.resize(infile.getLineCount());
-	vector<string> inversion(infile.getLineCount());
+	m_triadOptions.clear();
+	m_triadOptions["pitches"] = false; // show list of pitches
+	m_triadOptions["class"] = false; // show list of unique pitch classes
+	m_triadOptions["rest"] = false;  // include rest
+	m_triadOptions["low"] = false;   // sort pitches from low to high
+	m_triadOptions["partial"] = true; // include incomplete triads (major/minor thirds)
 
-	map<string, bool> options;
-	options["pitches"] = false; // show list of pitches
-	options["class"] = false; // show list of unique pitch classes
-	options["rest"] = false;  // include rest
-	options["low"] = false;   // sort pitches from low to high
-	options["partial"] = true; // include incomplete triads (major/minor thirds)
-
-
-	for (int i=0; i<infile.getLineCount(); i++) {
-		std::string value = infile[i].getTriadicQuality(infile, i,
-	 	                              m_quality[i], m_root[i], inversion[i], options);
-		if (m_root[i].empty()) {
-			m_root[i] = ".";
-		}
-		if ((m_quality[i] == "m") || //minor
-		   (m_quality[i] == "-m")) { //incomplete minor
-			infile[i].setValue("auto", "quality", m_quality[i]);
-			infile[i].setValue("auto", "root", m_root[i]);
-			infile[i].setValue("auto", "inversion", inversion[i]);
-		} else if (!m_quality[i].empty()) {
-			infile[i].setValue("auto", "quality", m_quality[i]);
-			infile[i].setValue("auto", "root", m_root[i]);
-			infile[i].setValue("auto", "inversion", inversion[i]);
+	if (m_triadQ) {
+		for (int i=0; i<infile.getLineCount(); i++) {
+			prepareTriad(infile, i);
 		}
 	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::prepareTriad -- Analyze the triad on a line, if not
+//     done yet.
+//
+
+void Tool_autocadence::prepareTriad(HumdrumFile& infile, int line) {
+	if (m_triadDone.at(line)) {
+		return;
+	}
+	m_triadDone[line] = true;
+	string inversion;
+	infile[line].getTriadicQuality(infile, line, m_quality[line], m_root[line],
+			inversion, m_triadOptions);
+	if (m_root[line].empty()) {
+		m_root[line] = ".";
+	}
+	if (!m_quality[line].empty()) {
+		infile[line].setValue("auto", "quality", m_quality[line]);
+		infile[line].setValue("auto", "root", m_root[line]);
+		infile[line].setValue("auto", "inversion", inversion);
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::getTriadRoot -- The --root observation for a line,
+//     such as "F" (major), "g" (minor) or "." (none).
+//
+
+const string& Tool_autocadence::getTriadRoot(HumdrumFile& infile, int line) {
+	prepareTriad(infile, line);
+	return m_root[line];
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::getTriadQuality -- The triad quality for a line,
+//     such as "M", "m", "-m" or "" (none).
+//
+
+const string& Tool_autocadence::getTriadQuality(HumdrumFile& infile, int line) {
+	prepareTriad(infile, line);
+	return m_quality[line];
 }
 
 
@@ -61879,10 +61957,11 @@ void Tool_autocadence::printScore(HumdrumFile& infile) {
 string Tool_autocadence::getTriadData(HumdrumFile& infile, int line) {
 	string output;
 	if (m_rootQ) {
-		if (m_root[line].empty()) {
+		const string& root = getTriadRoot(infile, line);
+		if (root.empty()) {
 			output += ".";
 		} else {
-			output += m_root[line];
+			output += root;
 		}
 	}
 	return output;
@@ -62068,6 +62147,13 @@ void Tool_autocadence::addMatchToScore(HumdrumFile& infile, int matchIndex) {
 	int status = getCadenceEndSliceNotes(endL, endU, count, infile, lindex, vindex, pindex);
 	if (!status) {
 		cerr << "Problem extracting slide end for cadence" << endl;
+		return;
+	}
+
+	// No cadence formula across a section boundary.
+	int firstLine = std::min(lindex, startU->getLineIndex());
+	int lastLine  = std::max(endL->getLineIndex(), endU->getLineIndex());
+	if (hasSectionBreakBetween(infile, firstLine, lastLine)) {
 		return;
 	}
 
@@ -63070,13 +63156,20 @@ void Tool_autocadence::printIntervalDataLineScore(HumdrumFile& infile,
 	// match.  A CVF-table "Authentic" has no strength attached.
 	bool sempliciQ = (m_authenticLabels != 0) &&
 			meetsCadenzeSempliciCriteria(infile, index);
+	// A Plagal arrival on a "9-8-5" or "Phrygian 9-8-5" cadence is merged
+	// into that label ("Plagal 9-8-5", "Plagal Phrygian 9-8-5") rather than
+	// written as a separate label.
+	bool plagalQ = isPlagalArrival(index);
+	bool plagalMergedQ = false;
 	if (!clabel.empty()) {
 		string slabel = sortUniqueChars(clabel);
 		string cadence = sempliciQ ? "Authentic" : getCadenceLabel(slabel);
 		// Empty string = suppressor entry in m_cadenceLabels: no cadence annotation.
 		if (!cadence.empty()) {
 			string infolabel = cadence;
-			bool isPhrygian = getPhrygian(infile, index);
+			// A bassizans (B or b) at the arrival rules out a Phrygian label.
+			bool bassizansQ = (slabel.find_first_of("Bb") != string::npos);
+			bool isPhrygian = !bassizansQ && getPhrygian(infile, index);
 			if (isPhrygian) {
 				if (infolabel.compare(0, 7, "Evaded ") == 0) {
 					infolabel.insert(7, "Phrygian ");
@@ -63085,6 +63178,11 @@ void Tool_autocadence::printIntervalDataLineScore(HumdrumFile& infile,
 				} else {
 					infolabel = "Phrygian " + infolabel;
 				}
+			}
+			if (plagalQ && !sempliciQ &&
+					((infolabel == "9-8-5") || (infolabel == "Phrygian 9-8-5"))) {
+				infolabel = "Plagal " + infolabel;
+				plagalMergedQ = true;
 			}
 			if (sempliciQ) {
 				double strength = getCadenzeSempliciStrength(infile, index, slabel);
@@ -63110,6 +63208,21 @@ void Tool_autocadence::printIntervalDataLineScore(HumdrumFile& infile,
 		}
 		if (m_infoQ && !infolabel.empty()) {
 			m_info << "cvf=\tcadence=" << infolabel << "\\nZZZ" << "\tM=" << m_barnum.at(index) << "\tfile=" << infile.getFilename() << endl;
+		}
+	}
+
+	// Otherwise Plagal is written in addition to any other cadence label
+	// on the line.
+	if (plagalQ && !plagalMergedQ) {
+		if (!cadenceline.str().empty()) {
+			cadenceline << "\n";
+		}
+		cadenceline << "!!LO:TX:a:B:rj:color=red:cadence:t=" << getCadenceDisplayText("Plagal");
+		if (m_tableQ) {
+			m_cadenceTypeCounts["Plagal"]++;
+		}
+		if (m_infoQ) {
+			m_info << "cvf=" << sortUniqueChars(clabel) << "\tcadence=Plagal\\nZZZ" << "\tM=" << m_barnum.at(index) << "\tfile=" << infile.getFilename() << endl;
 		}
 	}
 
@@ -63223,17 +63336,17 @@ void Tool_autocadence::printIntervalDataLineScore(HumdrumFile& infile,
 //
 // Tool_autocadence::getCadenceDisplayText -- Cadence label as typeset in
 //     the score: one word per line (spaces become "\\n"), with a final
-//     "\\n" when the label has more than one line, such as
-//     "Evaded\\nClausula\\nVera\\n".  -t and -i keep the spaces.
+//     "\\n", such as "Evaded\\nClausula\\nVera\\n" or "Plagal\\n".  The
+//     final "\\n" lifts the label one line, so every label, including
+//     single-word ones, must have it to sit at the same height.
+//     -t and -i keep the spaces.
 //
 
 string Tool_autocadence::getCadenceDisplayText(const string& label) {
 	string output = label;
 	HumRegex hre;
 	hre.replaceDestructive(output, "\\n", " ", "g");
-	if (output.find("\\n") != std::string::npos) {
-		output += "\\n";
-	}
+	output += "\\n";
 	return output;
 }
 
@@ -63501,9 +63614,20 @@ bool Tool_autocadence::meetsCadenzeSempliciCriteria(HumdrumFile& infile, int ind
 		return false;
 	}
 
+	// No cadence across a section boundary: the bass note approaching the
+	// arrival must be in the same section.
+	for (int j=1; j<(int)m_bassEvents.size(); j++) {
+		if (m_bassEvents[j].line == index) {
+			if (hasSectionBreakBetween(infile, m_bassEvents[j-1].line, index)) {
+				return false;
+			}
+			break;
+		}
+	}
+
 	// Hard 2: last --root observation before the arrival is an uppercase
 	// letter (major triad or major third).  CVF matches are not required.
-	if (!hasPreviousMajorSonority(index)) {
+	if (!hasPreviousMajorSonority(infile, index)) {
 		return false;
 	}
 
@@ -63626,7 +63750,8 @@ string Tool_autocadence::getCadenzeSempliciCategory(double strength) {
 // Tool_autocadence::writeCadenzeSempliciLine -- Write the cadence line for a
 //     Cadenze Semplici moment.  label is "Authentic", possibly with a prefix
 //     such as "Phrygian ".  Modes for -a (--authentic-labels):
-//        0: Cadenze Semplici analysis skipped (this function is not called)
+//        0: Cadenze Semplici and Plagal analyses skipped (this function
+//           is not called)
 //        1: text category (Strong/Weak/Attenuated Authentic);
 //           Attenuated written as a comment that verovio does not display
 //        2: same as 1, with Attenuated displayed
@@ -63848,22 +63973,37 @@ bool Tool_autocadence::hasDoubleBarEnding(HumdrumFile& infile, int index) {
 		return false;
 	}
 	for (int i=index+1; i<infile.getLineCount(); i++) {
-		if (!infile[i].isBarline()) {
+		if (infile[i].isBarline()) {
+			return isDoubleBarline(infile, i);
+		}
+	}
+	return false;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::isDoubleBarline -- True when a barline line is a double
+//     bar in any **kern spine: a final barline (==), a double bar (=||), or
+//     a repeat sign (such as =:|! or =!|:).
+//
+
+bool Tool_autocadence::isDoubleBarline(HumdrumFile& infile, int index) {
+	if (!infile[index].isBarline()) {
+		return false;
+	}
+	for (int j=0; j<infile[index].getFieldCount(); j++) {
+		HTp token = infile.token(index, j);
+		if (!token->isKern()) {
 			continue;
 		}
-		for (int j=0; j<infile[i].getFieldCount(); j++) {
-			HTp token = infile.token(i, j);
-			if (!token->isKern()) {
-				continue;
-			}
-			if ((token->find("==") != string::npos) ||
-					(token->find("||") != string::npos) ||
-					(token->find("|!") != string::npos) ||
-					(token->find("!|") != string::npos)) {
-				return true;
-			}
+		if ((token->find("==") != string::npos) ||
+				(token->find("||") != string::npos) ||
+				(token->find("|!") != string::npos) ||
+				(token->find("!|") != string::npos)) {
+			return true;
 		}
-		return false;
 	}
 	return false;
 }
@@ -63950,6 +64090,731 @@ bool Tool_autocadence::hasRealVoiceBassizans(HumdrumFile& infile, int index) {
 
 //////////////////////////////
 //
+// Tool_autocadence::preparePlagalCadences -- Mark the arrival lines of
+//     Plagal (IV-I) cadences in m_plagalArrival.  No suspension is needed.
+//
+//     The score is cut into triad slices: runs of consecutive sonorities
+//     with the same triad in the triad analysis (getTriadicQuality(), as
+//     used by the triad tool and --root).  Sonorities that are not full
+//     triads (dyads, unisons, other chords) are ignored.  A slice ends when
+//     a different triad starts, when all parts rest, at a double barline or
+//     section label (*>), or at the end of the piece.  Only major and minor
+//     slices can be the I or IV below, so a diminished or augmented slice
+//     between them breaks the progression.
+//
+//     Two slices in a row (with no all-part rest between them) form a
+//     Plagal (IV - I) cadence when, using the extremis lowest line as the bass:
+//       - Last slice (I): its main bass note, the pitch class sounding the
+//         longest in the slice, is the final.  The triad root is the final
+//         (root position), and the final is in the bass at the arrival
+//         point (the start of the slice).
+//       - First slice (IV): the triad root is a fourth above the final,
+//         and the bass touches that pitch class (root position at some point).
+//       - The bass moves directly from the fourth to the final at the
+//         arrival, down a perfect fourth or up a perfect fifth (or a
+//         compound of these), with no rest or other note between them.
+//       - These bass notes (the first slice's fourth and the final at the
+//         arrival point) come from the same real voice: the voice sounding
+//         the extremis note.
+//       - In that voice, the arrival note is the last note of a section:
+//         only rests (or nothing) come between it and a double barline,
+//         a section label or the end of the piece.  Another note (even a
+//         repeated final) before that disqualifies it.
+//       - The last slice is at least as long as the IV slice (or the
+//         bass final has a terminal long mark, so it is held longer).
+//       - The last slice ends a section, or is longer than the slice that
+//         follows it.  A section ends at the end of the piece, at an
+//         all-part rest, or at a double barline or section label (*>)
+//         where the slice ends.
+//     The arrival is where the bass arrives on the final: the first line of
+//     the last slice, or earlier when the final triad is delayed (such as
+//     by a suspension) and the bass final is attacked during the IV
+//     slice, then held into the final triad.  The IV slice is then
+//     measured up to the bass arrival.
+//
+//     Slices are only built where a cadence is possible: around bass notes
+//     that are approached by the Plagal bass leap and that end a section
+//     in their voice (see hasPlagalBassLeap() and hasPlagalSectionEnd()).
+//     The slices there are the same as a scan of the whole piece would
+//     give (see findSliceWindowStart()).
+//
+
+void Tool_autocadence::preparePlagalCadences(HumdrumFile& infile) {
+	m_plagalArrival.assign(infile.getLineCount(), false);
+	prepareTerminalLong(infile);
+
+	// Each candidate is the bass note at the arrival point (the extremis
+	// note sounding where the I slice starts).  The criteria that only
+	// need the bass line are checked first, so the triad slices are only
+	// built around the few bass notes that pass them.  The bass leap is
+	// two array lookups, so it is checked before the section ending.
+	for (int e=1; e<(int)m_bassEvents.size(); e++) {
+		if (!hasPlagalBassLeap(e)) {
+			continue;
+		}
+		// The I slice starts while the bass note sounds, which can include
+		// earlier zero-duration lines at the same time as its attack.
+		const BassEvent& bass = m_bassEvents[e];
+		int firstLine = bass.line;
+		for (int i=bass.line-1; i>=0; i--) {
+			if (!infile[i].isData()) {
+				continue;
+			}
+			if (infile[i].getDurationFromStart() < bass.start) {
+				break;
+			}
+			firstLine = i;
+		}
+		if (!hasPlagalSectionEnd(infile, e, firstLine)) {
+			continue;
+		}
+		markPlagalSlices(infile, e, firstLine);
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::hasPlagalBassLeap -- True when the bass moves into
+//     bass note eventIndex down a perfect fourth or up a perfect fifth (or
+//     compounds), with no rest between them, and the two notes share a
+//     real voice.
+//
+
+bool Tool_autocadence::hasPlagalBassLeap(int eventIndex) {
+	if (eventIndex < 1) {
+		return false;
+	}
+	const BassEvent& bass = m_bassEvents.at(eventIndex);
+	int b40 = m_extremisB40.at(bass.line);
+	int prevB40 = m_extremisPrevB40.at(bass.line);
+	if ((b40 <= 0) || (prevB40 <= 0)) {
+		return false; // no previous note, or a rest comes before this one
+	}
+	int leap = b40 - prevB40;
+	if (!(((leap < 0) && (-leap % 40 == 17)) || ((leap > 0) && (leap % 40 == 23)))) {
+		return false;
+	}
+	return (bass.voices & m_bassEvents[eventIndex-1].voices) != 0;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::hasPlagalSectionEnd -- True when, on a data line where
+//     the I slice could start (while bass note eventIndex sounds), a voice
+//     sounding the bass note and the note before it is on its last note
+//     of a section.
+//
+
+bool Tool_autocadence::hasPlagalSectionEnd(HumdrumFile& infile, int eventIndex,
+		int firstLine) {
+	const BassEvent& bass = m_bassEvents.at(eventIndex);
+	unsigned long long voices = bass.voices & m_bassEvents.at(eventIndex-1).voices;
+	for (int i=firstLine; i<infile.getLineCount(); i++) {
+		if (!infile[i].isData()) {
+			continue;
+		}
+		if (infile[i].getDurationFromStart() >= bass.end) {
+			break;
+		}
+		if (hasBassSectionEnd(infile, i, voices, bass.pc)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::markPlagalSlices -- Build the triad slices around bass
+//     note eventIndex and mark each Plagal arrival whose I slice starts
+//     while that note sounds.
+//
+
+void Tool_autocadence::markPlagalSlices(HumdrumFile& infile, int eventIndex,
+		int firstLine) {
+	const BassEvent& bass = m_bassEvents.at(eventIndex);
+	int startLine = findSliceWindowStart(infile, firstLine);
+	bool endQ = buildTriadSlices(infile, startLine, bass.end);
+	assignSliceBass();
+	for (int k=1; k<(int)m_slices.size(); k++) {
+		if ((m_slices[k].start < bass.start) || (m_slices[k].start >= bass.end)) {
+			continue;
+		}
+		bool lastSliceQ = (k == (int)m_slices.size() - 1);
+		if (lastSliceQ && !endQ) {
+			continue; // never happens: the window ends after the next slice
+		}
+		int arrivalLine = getPlagalArrivalLine(infile, k, lastSliceQ);
+		if (arrivalLine >= 0) {
+			m_plagalArrival.at(arrivalLine) = true;
+		}
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::isSliceTriad -- True when the line is a full triad
+//     that can start or continue a triad slice.
+//
+
+bool Tool_autocadence::isSliceTriad(HumdrumFile& infile, int line) {
+	const string& quality = getTriadQuality(infile, line);
+	if ((quality != "M") && (quality != "m") && (quality != "d") && (quality != "A")) {
+		return false;
+	}
+	return rootObservationToPitchClass(getTriadRoot(infile, line)) >= 0;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::isSectionBreakLine -- True for a double barline or a
+//     section label (the lines that hasSectionBreak() looks for).
+//
+
+bool Tool_autocadence::isSectionBreakLine(HumdrumFile& infile, int line) {
+	if (isDoubleBarline(infile, line)) {
+		return true;
+	}
+	if (infile[line].isInterpretation()) {
+		for (int j=0; j<infile[line].getFieldCount(); j++) {
+			HTp token = infile.token(line, j);
+			if ((token->compare(0, 2, "*>") == 0) &&
+					(token->find('[') == string::npos)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::findSliceWindowStart -- The line where the slice open
+//     just before firstLine starts (the slice of the last triad before
+//     firstLine), or 0 when there is no triad before it.  Starting from
+//     there, buildTriadSlices() produces the same slices as a scan of the
+//     whole piece.
+//
+
+int Tool_autocadence::findSliceWindowStart(HumdrumFile& infile, int firstLine) {
+	// The last triad before firstLine (a line where all parts rest is never
+	// a triad).
+	int last = -1;
+	for (int i=firstLine-1; i>=0; i--) {
+		if (infile[i].isData() && isSliceTriad(infile, i)) {
+			last = i;
+			break;
+		}
+	}
+	if (last < 0) {
+		return 0;
+	}
+	// Its slice starts at the earliest triad with the same root before it,
+	// with no all-part rest, section break or other triad between them.
+	string root = getTriadRoot(infile, last);
+	int sliceStart = last;
+	for (int i=last-1; i>=0; i--) {
+		if (!infile[i].isData()) {
+			if (isSectionBreakLine(infile, i)) {
+				break;
+			}
+			continue;
+		}
+		if (getPitchClassMask(infile, i) == 0) {
+			break;
+		}
+		if (!isSliceTriad(infile, i)) {
+			continue;
+		}
+		if (getTriadRoot(infile, i) != root) {
+			break;
+		}
+		sliceStart = i;
+	}
+	return sliceStart;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::buildTriadSlices -- Cut the score into triad slices
+//     (see preparePlagalCadences()) in m_slices, starting at startLine
+//     with no slice open.  Stops after closing the first slice that starts
+//     at or after stopTime.  Returns true when the end of the piece was
+//     reached.
+//
+
+bool Tool_autocadence::buildTriadSlices(HumdrumFile& infile, int startLine,
+		HumNum stopTime) {
+	m_slices.clear();
+	TriadSlice current;
+	bool openQ = false;
+
+	auto closeSlice = [&](HumNum endTime, int endLine) {
+		if (openQ) {
+			current.end = endTime;
+			current.endLine = endLine;
+			m_slices.push_back(current);
+			openQ = false;
+		}
+	};
+	auto doneQ = [&]() {
+		return !m_slices.empty() && (m_slices.back().start >= stopTime);
+	};
+
+	for (int i=startLine; i<infile.getLineCount(); i++) {
+		if (!infile[i].isData()) {
+			if (openQ && hasSectionBreak(infile, i + 1) && !hasSectionBreak(infile, i)) {
+				// A double barline or section label ends the slice.
+				current.sectionEndQ = true;
+				closeSlice(infile[i].getDurationFromStart(), i);
+				if (doneQ()) {
+					return false;
+				}
+			}
+			continue;
+		}
+		HumNum time = infile[i].getDurationFromStart();
+		int pcMask = getPitchClassMask(infile, i);
+		if (pcMask == 0) {
+			// All parts rest.
+			closeSlice(time, i);
+			if (doneQ()) {
+				return false;
+			}
+			continue;
+		}
+		if (!isSliceTriad(infile, i)) {
+			// Not a full triad: ignored.
+			continue;
+		}
+		const string& root = getTriadRoot(infile, i);
+		if (openQ && (current.root == root)) {
+			continue;
+		}
+		closeSlice(time, i);
+		if (doneQ()) {
+			return false;
+		}
+		current = TriadSlice();
+		current.startLine = i;
+		current.start     = time;
+		current.root      = root;
+		current.rootPc    = rootObservationToPitchClass(root);
+		current.quality   = getTriadQuality(infile, i);
+		current.majorQ    = (current.quality == "M") || (current.quality == "A");
+		openQ = true;
+	}
+	closeSlice(infile.getScoreDuration(), infile.getLineCount());
+	return true;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::assignSliceBass -- Bass time per pitch class in each
+//     slice of m_slices (slices and bass events are both in time order and
+//     do not overlap).
+//
+
+void Tool_autocadence::assignSliceBass(void) {
+	int first = 0;
+	for (TriadSlice& slice : m_slices) {
+		while ((first < (int)m_bassEvents.size()) &&
+				(m_bassEvents[first].end <= slice.start)) {
+			first++;
+		}
+		HumNum longest = 0;
+		for (int j=first; j<(int)m_bassEvents.size(); j++) {
+			const BassEvent& bass = m_bassEvents[j];
+			if (bass.start >= slice.end) {
+				break;
+			}
+			HumNum start = (bass.start > slice.start) ? bass.start : slice.start;
+			HumNum end   = (bass.end   < slice.end)   ? bass.end   : slice.end;
+			if (end <= start) {
+				continue;
+			}
+			slice.bassDur[bass.pc] += end - start;
+			slice.bassVoices[bass.pc] |= bass.voices;
+			if ((bass.start <= slice.start) && (bass.end > slice.start)) {
+				slice.startBassPc = bass.pc;
+				slice.startBassVoices = bass.voices;
+				slice.startBassLine = bass.line;
+				slice.startBassTime = bass.start;
+			}
+			// Ties go to the pitch class heard first.
+			if (slice.bassDur[bass.pc] > longest) {
+				longest = slice.bassDur[bass.pc];
+				slice.mainBassPc = bass.pc;
+			}
+		}
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::getPlagalArrivalLine -- The arrival line when slices
+//     k-1 (IV) and k (I) of m_slices form a Plagal cadence, otherwise -1.
+//     lastSliceQ: slice k is the last slice of the piece.
+//
+
+int Tool_autocadence::getPlagalArrivalLine(HumdrumFile& infile, int k,
+		bool lastSliceQ) {
+	const TriadSlice& plagal  = m_slices[k-1];
+	const TriadSlice& arrival = m_slices[k];
+	auto majorMinor = [](const TriadSlice& slice) {
+		return (slice.quality == "M") || (slice.quality == "m");
+	};
+	int final = arrival.mainBassPc;
+	int fourth = (final + 5) % 12;
+	// The bass may arrive on the final before the final triad sounds
+	// (such as under a suspension): attacked during the IV slice
+	// and held into the final triad.
+	bool bassFirstQ = (arrival.startBassTime > plagal.start) &&
+			(arrival.startBassTime < arrival.start);
+	// The IV and I slices must be consecutive: no all-part rest between
+	// them, and the IV not ended by a section break.
+	if (plagal.sectionEndQ || (plagal.end != arrival.start)) {
+		return -1;
+	}
+	if (!majorMinor(plagal) || !majorMinor(arrival)) {
+		return -1;
+	}
+	if ((final < 0) || (arrival.rootPc != final)) {
+		return -1;
+	}
+	// The final must be in the bass at the arrival point itself.
+	if (arrival.startBassPc != final) {
+		return -1;
+	}
+	if ((plagal.rootPc != fourth) || (plagal.bassDur[fourth] <= 0)) {
+		return -1;
+	}
+	// The bass notes above must all come from the same real voice.
+	unsigned long long voices = plagal.bassVoices[fourth] & arrival.startBassVoices;
+	if (voices == 0) {
+		return -1;
+	}
+	// The bass moves directly from the fourth to the final, down a
+	// perfect fourth or up a perfect fifth (or compounds), in that voice.
+	int bassLine = arrival.startBassLine;
+	int b40 = (bassLine >= 0) ? m_extremisB40.at(bassLine) : 0;
+	int prevB40 = (bassLine >= 0) ? m_extremisPrevB40.at(bassLine) : 0;
+	if ((b40 <= 0) || (prevB40 <= 0)) {
+		return -1; // no previous note, or a rest comes before the final
+	}
+	int leap = b40 - prevB40;
+	if (!(((leap < 0) && (-leap % 40 == 17)) || ((leap > 0) && (leap % 40 == 23)))) {
+		return -1;
+	}
+	unsigned long long prevVoices = 0;
+	for (int j=1; j<(int)m_bassEvents.size(); j++) {
+		if (m_bassEvents[j].line == bassLine) {
+			prevVoices = m_bassEvents[j-1].voices;
+			break;
+		}
+	}
+	voices &= prevVoices;
+	if (voices == 0) {
+		return -1;
+	}
+	// The arrival note ends a section in the bass voice.
+	if (!hasBassSectionEnd(infile, arrival.startLine, voices, final)) {
+		return -1;
+	}
+	// The arrival point is where the bass arrives on the final.
+	int    arrivalLine = arrival.startLine;
+	HumNum arrivalTime = arrival.start;
+	if (bassFirstQ) {
+		arrivalLine = arrival.startBassLine;
+		arrivalTime = arrival.startBassTime;
+	}
+	HumNum arrivalDur = arrival.end - arrivalTime;
+	// A bass final with a terminal long mark is held beyond its written
+	// duration, so it is long enough.
+	if ((arrivalDur < (arrivalTime - plagal.start)) &&
+			!hasTerminalLongBass(infile, arrival.startLine, voices, final)) {
+		return -1;
+	}
+	bool sectionEndQ = arrival.sectionEndQ || lastSliceQ ||
+			(m_slices[k+1].start != arrival.end) || // all-part rest follows
+			hasSectionBreak(infile, arrival.endLine);
+	if (!sectionEndQ) {
+		const TriadSlice& next = m_slices[k+1];
+		if (arrivalDur <= (next.end - next.start)) {
+			return -1;
+		}
+	}
+	return arrivalLine;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::prepareTerminalLong -- Store the **kern signifier for
+//     terminal longs from the file's RDF records (such as "l" for
+//     !!!RDF**kern: l = terminal long), as Tool_kern2mens does.
+//
+
+void Tool_autocadence::prepareTerminalLong(HumdrumFile& infile) {
+	m_terminalLong.clear();
+	HumRegex hre;
+	for (int i=infile.getLineCount() - 1; i>=0; i--) {
+		if (infile[i].hasSpines() || !infile[i].isReferenceRecord()) {
+			continue;
+		}
+		if (infile[i].getReferenceKey() != "RDF**kern") {
+			continue;
+		}
+		string value = infile[i].getReferenceValue();
+		if (hre.search(value, "^\\s*([^\\s]+)\\s*=\\s*(.*)\\s*$")) {
+			string signifier  = hre.getMatch(1);
+			string definition = hre.getMatch(2);
+			if (hre.search(definition, "terminal\\s+long") ||
+					hre.search(definition, "long\\s+note")) {
+				m_terminalLong = signifier;
+				return;
+			}
+		}
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::hasTerminalLongBass -- True when, in one of the given
+//     voices (track bits) sounding pitch class pc on the given line, that
+//     note (or one of its tied parts) has the terminal long signifier.
+//
+
+bool Tool_autocadence::hasTerminalLongBass(HumdrumFile& infile, int line,
+		unsigned long long voices, int pc) {
+	if (m_terminalLong.empty()) {
+		return false;
+	}
+	for (int j=0; j<infile[line].getFieldCount(); j++) {
+		HTp token = infile.token(line, j);
+		if (!token->isKern() || (token->getTrack() >= 64) ||
+				!((voices >> token->getTrack()) & 1ULL)) {
+			continue;
+		}
+		HTp note = token->isNull() ? token->resolveNull() : token;
+		if (!note || note->isNull() || note->isRest()) {
+			continue;
+		}
+		vector<int> pitches;
+		note->getMidiPitches(pitches);
+		bool foundQ = false;
+		for (int pitch : pitches) {
+			int m = std::abs(pitch);
+			if ((m > 0) && ((m % 12) == pc)) {
+				foundQ = true;
+			}
+		}
+		if (!foundQ) {
+			continue;
+		}
+		// Back up to the attack, then check every tied part.
+		while (note && note->isSecondaryTiedNote()) {
+			note = note->getPreviousNNDT();
+		}
+		while (note) {
+			if (note->find(m_terminalLong) != string::npos) {
+				return true;
+			}
+			HTp next = note->getNextNNDT();
+			if (!next || !next->isSecondaryTiedNote()) {
+				break;
+			}
+			note = next;
+		}
+	}
+	return false;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::hasBassSectionEnd -- True when, in one of the given
+//     voices (track bits) sounding pitch class pc on the given line, that
+//     note is the voice's last note before a double barline or section
+//     label (*>), or the end of the piece.  Tied continuations are part of
+//     the note, and rests may follow it; any new attack (including a
+//     repeated note) before the section ends disqualifies it.
+//
+
+bool Tool_autocadence::hasBassSectionEnd(HumdrumFile& infile, int line,
+		unsigned long long voices, int pc) {
+	for (int j=0; j<infile[line].getFieldCount(); j++) {
+		HTp token = infile.token(line, j);
+		if (!token->isKern() || (token->getTrack() >= 64) ||
+				!((voices >> token->getTrack()) & 1ULL)) {
+			continue;
+		}
+		HTp note = token->isNull() ? token->resolveNull() : token;
+		if (!note || note->isNull() || note->isRest()) {
+			continue;
+		}
+		vector<int> pitches;
+		note->getMidiPitches(pitches);
+		bool foundQ = false;
+		for (int pitch : pitches) {
+			int m = std::abs(pitch);
+			if ((m > 0) && ((m % 12) == pc)) {
+				foundQ = true;
+			}
+		}
+		if (!foundQ) {
+			continue;
+		}
+		HTp next = note->getNextNNDT();
+		while (next && next->isSecondaryTiedNote()) {
+			note = next;
+			next = next->getNextNNDT();
+		}
+		// Rests may follow before the section ends.
+		while (next && next->isRest()) {
+			next = next->getNextNNDT();
+		}
+		if (!next) {
+			return true; // last note of the piece in this voice
+		}
+		// A section break between the arrival note and the next note.
+		if (hasSectionBreakBetween(infile, note->getLineIndex(), next->getLineIndex())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::isPlagalArrival -- True when a Plagal cadence arrives
+//     on this line (see preparePlagalCadences()).
+//
+
+bool Tool_autocadence::isPlagalArrival(int index) {
+	if ((index < 0) || (index >= (int)m_plagalArrival.size())) {
+		return false;
+	}
+	return m_plagalArrival[index];
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::hasSectionBreakBetween -- True when a double barline
+//     or a section label (*>name) comes after line startLine and before
+//     line endLine.  Cadences are not detected across such a boundary.
+//
+
+bool Tool_autocadence::hasSectionBreakBetween(HumdrumFile& infile,
+		int startLine, int endLine) {
+	if (startLine < 0) {
+		startLine = 0;
+	}
+	if (endLine > infile.getLineCount()) {
+		endLine = infile.getLineCount();
+	}
+	for (int i=startLine+1; i<endLine; i++) {
+		if (isDoubleBarline(infile, i)) {
+			return true;
+		}
+		if (infile[i].isInterpretation()) {
+			for (int k=0; k<infile[i].getFieldCount(); k++) {
+				HTp label = infile.token(i, k);
+				if ((label->compare(0, 2, "*>") == 0) &&
+						(label->find('[') == string::npos)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::hasSectionBreak -- True when a double barline or a
+//     section label (*>name) comes just before the given line, after the
+//     last data line before it.  Used to test whether a triad slice ends
+//     a section; endLine is the line where the slice ends.
+//
+
+bool Tool_autocadence::hasSectionBreak(HumdrumFile& infile, int endLine) {
+	if (endLine > infile.getLineCount()) {
+		endLine = infile.getLineCount();
+	}
+	for (int i=endLine-1; i>=0; i--) {
+		if (infile[i].isData()) {
+			return false;
+		}
+		if (isDoubleBarline(infile, i)) {
+			return true;
+		}
+		if (infile[i].isInterpretation()) {
+			for (int j=0; j<infile[i].getFieldCount(); j++) {
+				HTp token = infile.token(i, j);
+				if ((token->compare(0, 2, "*>") == 0) &&
+						(token->find('[') == string::npos)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_autocadence::getPitchClassMask -- Pitch classes sounding on a data
+//     line, including notes sustained into it, as bits (bit 0 = C).
+//     Returns 0 when all parts rest.
+//
+
+int Tool_autocadence::getPitchClassMask(HumdrumFile& infile, int index) {
+	int mask = 0;
+	vector<int> midis = infile[index].getMidiPitchesResolveNull();
+	for (int midi : midis) {
+		int m = (midi < 0) ? -midi : midi;
+		if (m > 0) {
+			mask |= 1 << (m % 12);
+		}
+	}
+	return mask;
+}
+
+
+
+//////////////////////////////
+//
 // Tool_autocadence::prepareExtremisBass -- Get the synthetic lowest-line
 //     events from Tool_extremis, then store the melodic interval from the
 //     previous event on the input line where each note event starts.
@@ -63968,6 +64833,38 @@ void Tool_autocadence::prepareExtremisBass(HumdrumFile& infile) {
 	Tool_extremis extremis;
 	vector<Tool_extremis::SynthEvent> events;
 	extremis.getEvents(infile, events);
+
+	m_bassEvents.clear();
+	for (const Tool_extremis::SynthEvent& event : events) {
+		if (event.isRest || (event.b40 <= 0)) {
+			continue;
+		}
+		BassEvent bass;
+		bass.line  = event.startLine;
+		bass.start = infile[event.startLine].getDurationFromStart();
+		bass.end   = bass.start + event.duration;
+		int midi   = Convert::base40ToMidiNoteNumber(event.b40);
+		bass.pc    = midi % 12;
+		// Real voices sounding this lowest note where the event starts.
+		for (int j=0; j<infile[event.startLine].getFieldCount(); j++) {
+			HTp token = infile.token(event.startLine, j);
+			if (!token->isKern()) {
+				continue;
+			}
+			HTp note = token->isNull() ? token->resolveNull() : token;
+			if (!note || note->isNull() || note->isRest()) {
+				continue;
+			}
+			vector<int> pitches;
+			note->getMidiPitches(pitches);
+			for (int pitch : pitches) {
+				if ((std::abs(pitch) == midi) && (token->getTrack() < 64)) {
+					bass.voices |= 1ULL << token->getTrack();
+				}
+			}
+		}
+		m_bassEvents.push_back(bass);
+	}
 
 	for (int i=1; i<(int)events.size(); i++) {
 		const Tool_extremis::SynthEvent& event = events[i];
@@ -64160,12 +65057,12 @@ bool Tool_autocadence::isCadentialSuspensionPair(HTp lower, HTp upper) {
 //     is the proxy for a major triad or a major third.
 //
 
-bool Tool_autocadence::hasPreviousMajorSonority(int index) {
+bool Tool_autocadence::hasPreviousMajorSonority(HumdrumFile& infile, int index) {
 	for (int i=index-1; i>=0; i--) {
 		if (i >= (int)m_root.size()) {
 			continue;
 		}
-		const string& root = m_root[i];
+		const string& root = getTriadRoot(infile, i);
 		if (root.empty() || (root == ".")) {
 			continue;
 		}
@@ -64275,7 +65172,7 @@ int Tool_autocadence::arrivalRootPitchClass(HumdrumFile& infile, int index) {
 		return -1;
 	}
 	if (index < (int)m_root.size()) {
-		int rootPc = rootObservationToPitchClass(m_root[index]);
+		int rootPc = rootObservationToPitchClass(getTriadRoot(infile, index));
 		if (rootPc >= 0) {
 			return rootPc;
 		}
@@ -65109,6 +66006,7 @@ void Tool_autocadence::prepareCadenceDefinitions(void) {
 	/*  57 */ {"P", "C",	"PC1",	R"(^2_1:-2, 1_-4:2, 5_)"},
 	/*  58 */ {"P", "C",	"PC2",	R"(^2_1:-2, 8_(?:5|-4):2, 5_)"},
 	/*  59 */ {"P", "C",	"PC3",	R"(^2_1:-2, 8_1:1, 8_(?:5|-4):2, 5_)"},
+	/*  59 */ {"P", "C",	"PC4",	R"(^2_1:-2, 8_1:-2, 7_1:2, 8_(?:5|-4):2, 5_)"},
 	/*  59 */ {"P", "c",	"Pc1",	R"(^2_1:-2, 8_(?:5|-4):1, 4D_)"},
 	/*  59 */ {"P", "c",	"Pc2",	R"(^2_1:-2, 8_1:1, 8_(?:5|-4):1, 4D_)"},
 	/*  60 */ {"Q", "C",	"QC1",	R"(^-2_1:-2, -3_-5:2, 4D?_)"},
@@ -120272,6 +121170,7 @@ Tool_musicxml2hum::Tool_musicxml2hum(void) {
 
 	define("r|recip=b", "output **recip spine");
 	define("s|stems=b", "include stems in output");
+	define("d|debug=b", "debug");
 
 	VoiceDebugQ = false;
 	DebugQ = false;
@@ -120281,8 +121180,7 @@ Tool_musicxml2hum::Tool_musicxml2hum(void) {
 
 //////////////////////////////
 //
-// Tool_musicxml2hum::convert -- Convert a MusicXML file into
-//     Humdrum content.
+// Tool_musicxml2hum::convert -- Convert a MusicXML file into Humdrum content.
 //
 
 bool Tool_musicxml2hum::convertFile(ostream& out, const char* filename) {
@@ -120346,7 +121244,7 @@ bool Tool_musicxml2hum::convert(ostream& out, xml_document& doc) {
 	fillPartData(partdata, partids, partinfo, partcontent);
 
 	// for debugging:
-	//printPartInfo(partids, partinfo, partcontent, partdata);
+	// printPartInfo(partids, partinfo, partcontent, partdata);
 
 	m_maxstaff = 0;
 	// check the voice info
@@ -120431,12 +121329,14 @@ bool Tool_musicxml2hum::convert(ostream& out, xml_document& doc) {
 	addHeaderRecords(outfile, doc);
 	addFooterRecords(outfile, doc);
 
-	Tool_ruthfix ruthfix;
-	ruthfix.run(outfile);
+	// Tool_ruthfix ruthfix;
+	// ruthfix.run(outfile);
 
 	addMeasureOneNumber(outfile);
 
 	// Maybe implement barnum tool and apply here based on options.
+	Tool_barnum barnum;
+	barnum.run(outfile);
 
 	Tool_chord chord;
 	chord.run(outfile);
@@ -121012,6 +121912,7 @@ void Tool_musicxml2hum::addFooterRecords(HumdrumFile& outfile, xml_document& doc
 void Tool_musicxml2hum::initialize(void) {
 	m_recipQ = getBoolean("recip");
 	m_stemsQ = getBoolean("stems");
+	m_debugQ = getBoolean("debug");
 	m_hasOrnamentsQ = false;
 }
 
@@ -121274,6 +122175,7 @@ void Tool_musicxml2hum::printPartInfo(vector<string>& partids,
 		}
 		cout << endl;
 	}
+	cout << "Leaving part information" << endl;
 }
 
 
@@ -145585,6 +146487,18 @@ void Tool_tassoize::processFile(HumdrumFile& infile) {
 	argv.push_back("s/=/ /g");
 	shed.process(argv);
 	shed.run(infile);
+
+	// Remove explicit vertical positioning of rests.
+	// The problem that Dorico incorrectly encodes the vocal tenor clef
+	// The score is an octave too high, and rest are also encoded too high,
+	// so this filter removes their position.
+	Tool_shed restshed;
+	vector<string> restargv;
+	restargv.push_back("shed");
+	restargv.push_back("-k");
+	restargv.push_back("-es/r[a-g]+/r/g");
+	restshed.process(restargv);
+	restshed.run(infile);
 }
 
 
@@ -148016,13 +148930,10 @@ void Tool_textract::initialize(void) {
 	m_expectedLines = 0;
 
 	if (getBoolean("syllables")) {
-		HumRegex hre;
-		vector<string> pieces;
-		hre.split(pieces, getString("syllables"), "\\s*,\\s*");
-		for (string& p : pieces) {
-			if (p.empty()) {
-				continue;
-			}
+		// Comma-separated list; stoi() skips the whitespace around entries.
+		istringstream list(getString("syllables"));
+		string p;
+		while (getline(list, p, ',')) {
 			try {
 				int n = stoi(p);
 				if (n > 0) {
@@ -149256,16 +150167,23 @@ void Tool_textract::refineLines(vector<vector<SungWord>>& lines) {
 //
 // Tool_textract::detectGenreLineCount -- If the score has
 //    !!@GENRE: sonetto (spaces or tabs after the colon), return 14;
-//    otherwise 0.
+//    otherwise 0.  Only the first !!@GENRE line is checked.
 //
 
 int Tool_textract::detectGenreLineCount(HumdrumFile& infile) {
-	HumRegex hre;
+	static const string key = "!!@GENRE:";
+	// Compiled once per process, not once per file.
+	static const regex sonetto("\\s*sonetto\\b",
+			regex::ECMAScript | regex::icase);
 	for (int i=0; i<infile.getLineCount(); i++) {
 		const string& line = infile[i].getText();
-		if (hre.search(line, "^!!@GENRE:\\s*sonetto\\b", "i")) {
-			return 14;
+		if (line.compare(0, key.size(), key) != 0) {
+			continue;
 		}
+		// Match the value right after the colon.
+		bool isSonnet = regex_search(line.begin() + key.size(), line.end(),
+				sonetto, regex_constants::match_continuous);
+		return isSonnet ? 14 : 0;
 	}
 	return 0;
 }
