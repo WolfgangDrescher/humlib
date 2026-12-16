@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Mi. 16 Dez. 2026 23:35:16 CET
+// Last Modified: Mi. 16 Dez. 2026 23:45:29 CET
 // Filename:      min/humlib.h
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.h
 // Syntax:        C++11
@@ -7773,6 +7773,8 @@ class Tool_deg : public HumTool {
 				static void     setShowOctaves (bool state) { m_octaveQ = state; }
 				static void     setForcedKey   (const std::string& key) { m_forcedKey = key; }
 
+				void            setKeyDesignation        (const std::string& key) { m_keyDesignation = key; }
+
 			protected:  // ScaleDegree class
 				std::string     generateDegDataToken     (void) const;
 				std::string     generateDegDataSubtoken  (int index) const;
@@ -7821,6 +7823,10 @@ class Tool_deg : public HumTool {
 				// m_b40tonic: the tonic pitch of the key expressed as base-40
 				int m_b40tonic = 0;
 
+				// m_keyDesignation: the key this **deg spine reads, shown in place
+				// of the key designation of the **kern spine
+				std::string m_keyDesignation;
+
 				// m_subtokens: Subtokens (of a chord)
 				std::vector<std::string> m_subtokens;
 
@@ -7862,6 +7868,7 @@ class Tool_deg : public HumTool {
 	//
 
 	public:  // Tool_deg class
+
 		      Tool_deg         (void);
 		     ~Tool_deg         () {};
 
@@ -7875,7 +7882,13 @@ class Tool_deg : public HumTool {
 		void            initialize               (void);
 
 		bool            setupSpineInfo           (HumdrumFile& infile);
-		void            prepareDegSpine          (std::vector<std::vector<ScaleDegree>>& degspine, HTp kernstart, HumdrumFile& infil);
+		void            prepareDegSpine          (std::vector<std::vector<ScaleDegree>>& degspine, HTp kernstart, HumdrumFile& infile, const std::map<int, std::vector<std::string>>& spineKeys, int spineIndex);
+		std::map<int, std::vector<std::string>> getSpineKeys(HTp kernstart);
+		std::vector<std::string> getDistinctKeys (HTp kernstart);
+		std::string     getSpineKey              (const std::vector<std::string>& keys, int spineIndex);
+		std::vector<std::string> getKeyDesignations(const std::string& token);
+		static bool     isKeyChange              (HTp token);
+		std::vector<std::string> assignKeysToSpines(const std::vector<std::string>& previousKeys, const std::vector<std::string>& keys);
 		void            printDegScore            (HumdrumFile& infile);
 		void            printDegScoreInterleavedWithInputScore(HumdrumFile& infile);
 		std::string     createOutputHumdrumLine  (HumdrumFile& infile, int lineIndex);
@@ -7954,6 +7967,8 @@ class Tool_deg : public HumTool {
 		bool m_degTiesQ        = false;   // used with -t option
 		bool m_resolveNullQ    = false;   // used with --resolve-null option
 		bool m_forceKeyQ       = false;   // used with -K option
+		bool m_spinePerKeyQ    = false;   // used with --spine-per-key option
+		bool m_singleSpineQ    = false;   // used with --single-spine option
 
 		std::string m_defaultKey  = "";    // used with --default-key option
 		std::string m_forcedKey   = "";    // used with --forced-key option
@@ -12402,6 +12417,7 @@ class Tool_tandeminfo : public HumTool {
 		std::string getDescription         (HTp token);
 		std::string checkForKeySignature   (const std::string& tok);
 		std::string checkForKeyDesignation (const std::string& tok);
+		std::string checkForSeveralKeys    (const std::string& tok);
 		std::string checkForInstrumentInfo (const std::string& tok);
 		std::string checkForLabelInfo      (const std::string& tok);
 		std::string checkForTimeSignature  (const std::string& tok);
