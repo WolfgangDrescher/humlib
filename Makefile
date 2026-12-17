@@ -161,7 +161,7 @@ endif
 ###########################################################################
 
 # targets which don't actually refer to files or should not be considered dependent files:
-.PHONY: fast examples myprograms src include dynamic cli min humlib.h pugixml.hpp pugiconfig.hpp
+.PHONY: test fast examples myprograms src include dynamic cli min humlib.h pugixml.hpp pugiconfig.hpp
 
 # vpath (short for "variable path") directive is used to specify a
 # search path for prerequisites (dependencies) of targets. This allows
@@ -212,6 +212,26 @@ fast:
 
 ##############################
 ##
+## test: Compile the CLI programs used in the tests of tests/cli and run
+##     the tests.  Further goals select the tests by suite or program:
+##     make test deg mintx
+##
+
+ifeq (test,$(firstword $(MAKECMDGOALS)))
+TESTFILTERS := $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
+ifneq (,$(TESTFILTERS))
+$(TESTFILTERS): ; @:
+endif
+endif
+
+test: library
+	@programs=$$(tests/cli/run-tests.sh --programs $(TESTFILTERS)) && $(MAKE) $$programs
+	@tests/cli/run-tests.sh $(TESTFILTERS)
+
+
+
+##############################
+##
 ## list: List makefile targets.
 ##
 
@@ -234,6 +254,8 @@ list:
 	@echo "   make programs   Same as default make target."
 	@echo "   make pugi       Compile pugixml library."
 	@echo "   make strip      Strip (remove debugging info) CLI programs."
+	@echo "   make test       Compile the tested CLI programs and run the tests."
+	@echo "   make test deg   Run only the tests of a suite or program."
 	@echo "   make superclean Delete object, library, and compiled CLI programs."
 	@echo "   make update     Download most recent code on Github."
 	@echo

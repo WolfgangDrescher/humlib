@@ -32,3 +32,4 @@ xx
 xxx
 Ort
 Gemfile.lock
+!tests/cli/**/*.krn
