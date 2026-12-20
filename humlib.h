@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Thu Dec 17 12:10:20 UTC 2026
+// Last Modified: Sun Dec 20 18:52:47 UTC 2026
 // Filename:      min/humlib.h
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.h
 // Syntax:        C++11
@@ -6632,6 +6632,39 @@ class Tool_barnum : public HumTool {
 };
 
 
+class Tool_beat : public HumTool {
+
+	public:
+		     Tool_beat (void);
+		     ~Tool_beat() {};
+
+		bool run           (HumdrumFileSet& infiles);
+		bool run           (HumdrumFile& infile);
+		bool run           (const string& indata, ostream& out);
+		bool run           (HumdrumFile& infile, ostream& out);
+
+	protected:
+		void               initialize  (void);
+		void               processFile (HumdrumFile& infile);
+		vector<string>     getTrackData(HumdrumFile& infile, int track);
+		HTp                getTrackToken(HLp line, int track);
+		int                getDisplayPriority(HTp token);
+
+	private:
+		bool        m_floatQ;               // used with -f option
+		int         m_digits = 0;           // used with -D option
+		bool        m_commaQ;               // used with -c option
+		bool        m_durationQ;            // used with -d option
+		bool        m_restQ;                // used with -r option
+		bool        m_tiedQ;                // used with -t option
+		bool        m_fullQ;                // used with --full option
+		string      m_beatsize;             // used with -u option
+		string      m_spineTracks = "";     // used with -s option
+		string      m_kernTracks = "";      // used with -k option
+		vector<bool> m_selectedKernSpines;  // used with -k and -s option
+};
+
+
 class Tool_binroll : public HumTool {
 	public:
 		         Tool_binroll      (void);
@@ -10057,8 +10090,10 @@ class Tool_mint : public HumTool {
 	protected:
 		void        initialize             (void);
 		void        processFile            (HumdrumFile& infile);
-		void        analyzeLine            (HumdrumFile& infile, int line);
-		int         processKernSpines      (HumdrumFile& infile, int line, int start);
+		void        printLine              (HumdrumLine& line);
+		void        printFields            (const std::vector<std::string>& fields);
+		void        addFollowingTokens     (std::vector<std::string>& fields, const std::vector<HTp>& subspines, bool deferredQ);
+		std::string getMintToken           (HTp token);
 		std::string getIntervalToken       (HTp token);
 		std::string getIntervalQuality     (int base40interval);
 		HTp         getPreviousAttackToken (HTp token);

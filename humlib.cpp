@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Thu Dec 17 12:10:20 UTC 2026
+// Last Modified: Sun Dec 20 18:52:47 UTC 2026
 // Filename:      min/humlib.cpp
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.cpp
 // Syntax:        C++11
@@ -3622,8 +3622,8 @@ int Convert::base40IntervalToDiatonic(int base40interval) {
       case 36: diatonic = 6; break;  // B#
       case 37: diatonic = 6; break;  // B##
 
-      case 38: diatonic = 0; break;  // C--
-      case 39: diatonic = 0; break;  // C-
+      case 38: diatonic = 7; break;  // C--
+      case 39: diatonic = 7; break;  // C-
    }
 
    return sign * (diatonic + octave * 7);
@@ -68394,6 +68394,273 @@ void Tool_barnum::initialize(void) {
 
 
 
+//////////////////////////////
+//
+// Tool_beat::Tool_beat -- Set the recognized options for the tool.
+//
+
+Tool_beat::Tool_beat(void) {
+	define("s|spine-tracks|spine|spines|track|tracks=s", "process only the specified spines");
+	define("k|kern-tracks=s",                            "process only the specified kern spines");
+	define("d|duration|dur=b",                           "display durations instead of beat positions");
+	define("u|beatsize|rhythm=s:4",                      "beatsize (recip rhythmic value); default=4");
+	define("f|float=b",                                  "floating-point beat values instead of rational numbers");
+	define("D|digits=i:0",                               "number of digits after decimal point (with -f)");
+	define("c|comma=b",                                  "display decimal points as commas (with -f)");
+	define("t|tied|ties=b",                              "show beats of tied notes");
+	define("r|rest=b",                                   "show beats of rests");
+	define("full=b",                                     "show numbers on each slice");
+}
+
+
+
+//////////////////////////////
+//
+// Tool_beat::run -- Do the main work of the tool.
+//
+
+bool Tool_beat::run(HumdrumFileSet &infiles) {
+	bool status = true;
+	for (int i = 0; i < infiles.getCount(); i++) {
+		status &= run(infiles[i]);
+	}
+	return status;
+}
+
+bool Tool_beat::run(const string &indata, ostream &out) {
+	HumdrumFile infile(indata);
+	bool status = run(infile);
+	if (hasAnyText()) {
+		getAllText(out);
+	} else {
+		out << infile;
+	}
+	return status;
+}
+
+bool Tool_beat::run(HumdrumFile &infile, ostream &out) {
+	bool status = run(infile);
+	if (hasAnyText()) {
+		getAllText(out);
+	} else {
+		out << infile;
+	}
+	return status;
+}
+
+bool Tool_beat::run(HumdrumFile &infile) {
+	initialize();
+	processFile(infile);
+	infile.createLinesFromTokens();
+	return true;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_beat::initialize --
+//
+
+void Tool_beat::initialize(void) {
+	m_floatQ = getBoolean("float");
+	m_digits = getInteger("digits");
+	m_commaQ = getBoolean("comma");
+	m_durationQ = getBoolean("duration");
+	m_beatsize = getString("beatsize");
+	m_restQ = getBoolean("rest");
+	m_tiedQ = getBoolean("tied");
+	m_fullQ = getBoolean("full");
+
+	if (m_digits < 0) {
+		m_digits = 0;
+	}
+	if (m_digits > 15) {
+		m_digits = 15;
+	}
+
+	if (getBoolean("spine-tracks")) {
+		m_spineTracks = getString("spine-tracks");
+	} else if (getBoolean("kern-tracks")) {
+		m_kernTracks = getString("kern-tracks");
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_beat::processFile --
+//
+
+void Tool_beat::processFile(HumdrumFile& infile) {
+
+	vector<HTp> kernspines = infile.getKernLikeSpineStartList();
+
+	int maxTrack = infile.getMaxTrack();
+
+	m_selectedKernSpines.resize(maxTrack + 1); // +1 is needed since track=0 is not used
+
+	// By default, process all tracks:
+	fill(m_selectedKernSpines.begin(), m_selectedKernSpines.end(), true);
+	// Otherwise, select which **kern track, or spine tracks to process selectively:
+
+	// Calculate which input spines to process based on -s or -k option:
+	if (!m_kernTracks.empty()) {
+		vector<int> ktracks = Convert::extractIntegerList(m_kernTracks, maxTrack);
+		fill(m_selectedKernSpines.begin(), m_selectedKernSpines.end(), false);
+		for (int i=0; i<(int)ktracks.size(); i++) {
+			int index = ktracks[i] - 1;
+			if ((index < 0) || (index >= (int)kernspines.size())) {
+				continue;
+			}
+			int track = kernspines.at(ktracks[i] - 1)->getTrack();
+			m_selectedKernSpines.at(track) = true;
+		}
+	} else if (!m_spineTracks.empty()) {
+		infile.makeBooleanTrackList(m_selectedKernSpines, m_spineTracks);
+	}
+
+	string suffix = m_durationQ ? "dur" : "absb";
+	string exinterp = "**cdata-" + suffix;
+	
+	for (HTp kernspine : kernspines) {
+		int track = kernspine->getTrack();
+		if (m_selectedKernSpines[track]) {
+			vector<string> trackData = getTrackData(infile, track);
+			infile.insertDataSpineAfter(track, trackData, ".", exinterp);
+		}
+	}
+
+	// Enables usage in verovio (`!!!filter: beat`)
+	m_humdrum_text << infile;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_beat::getTrackData -- Create beat spine data
+//
+
+vector<string> Tool_beat::getTrackData(HumdrumFile& infile, int track) {
+	vector<string> trackData;
+	trackData.resize(infile.getLineCount());
+
+	for (int i = 0; i < infile.getLineCount(); i++) {
+		HumNum num;
+		HLp line = infile.getLine(i);
+		if (!line->hasSpines()) continue;		
+		HTp token = getTrackToken(line, track);
+		if (token == nullptr) continue;
+
+		// If -d isset use token or line duration (depending on --full) as num
+		if (m_durationQ) {
+			num = m_fullQ ? line->getDuration() : token->getDurationToNoteEnd();
+		} else {
+			// Use duration from start as num
+			num = token->getDurationFromStart();
+		}
+
+		if (num == -1) continue;
+
+		// Use beatsize as basis for calculations
+		HumNum beatsize = Convert::recipToDuration(m_beatsize);
+		if (beatsize == 0) continue;
+		num /= beatsize;
+
+		string str = "";
+		if (m_floatQ) {
+			// Print floating-point beat values instead of rational numbers
+			stringstream beatStream;
+			if (m_digits) {
+				beatStream << std::fixed << std::setprecision(m_digits) << num.getFloat();
+				str = beatStream.str();
+				// Remove trailing zeros, e.g. 4.00 -> 4
+				str.erase(str.find_last_not_of('0') + 1);
+				if (str.back() == '.') {
+					str.pop_back();
+				}
+			} else {
+				beatStream << num.getFloat();
+				str = beatStream.str();
+			}
+			if (m_commaQ) {
+				// Replace . with , when using -f
+				HumRegex hre;
+				hre.replaceDestructive(str, ",", "\\.");
+			}
+		} else {
+			// Print two part HumNum as default option
+			stringstream beatStream;
+			num.printTwoPart(beatStream);
+			str = beatStream.str();
+		}
+
+		if (token->isRest()) {
+			// Add "r" suffix for rests
+			str = str + "r";
+		}
+
+		trackData[i] = str;
+	}
+
+	return trackData;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_beat::getTrackToken -- Select the token of a track (including
+//     spine splits) with the highest display priority, the shortest one
+//     on a tie.
+//
+
+HTp Tool_beat::getTrackToken(HLp line, int track) {
+	HTp selected = nullptr;
+	int selectedPriority = -1;
+	for (int j = 0; j < line->getFieldCount(); j++) {
+		HTp token = line->token(j);
+		if (token->getTrack() != track) {
+			continue;
+		}
+		int priority = getDisplayPriority(token);
+		if (priority < 0) {
+			continue;
+		}
+		if ((priority > selectedPriority) || ((priority == selectedPriority) &&
+				(token->getDurationToNoteEnd() < selected->getDurationToNoteEnd()))) {
+			selected = token;
+			selectedPriority = priority;
+		}
+	}
+	return selected;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_beat::getDisplayPriority -- Note attacks before sustained notes
+//     before rests before null tokens; -1 if the options hide the token.
+//
+
+int Tool_beat::getDisplayPriority(HTp token) {
+	if (token->isNull()) {
+		return m_fullQ ? 0 : -1;
+	}
+	if (token->isRest()) {
+		return (m_restQ || m_fullQ) ? 1 : -1;
+	}
+	if (token->isSustainedNote()) {
+		return (m_tiedQ || m_fullQ) ? 2 : -1;
+	}
+	return 3;
+}
+
+
+
 
 /////////////////////////////////
 //
@@ -98933,6 +99200,11 @@ bool Tool_filter::run(HumdrumFileSet& infiles) {
 
 		// filters with aliases:
 
+		} else if (commands[i].first == "beat") { // humlib version of Humdrum Toolkit beat tool
+			RUNTOOL(beat, infile, commands[i].second, status);
+		} else if (commands[i].first == "beatx") { // humlib cli name
+			RUNTOOL(beat, infile, commands[i].second, status);
+
 		} else if (commands[i].first == "colortriads") {
 			RUNTOOL(colortriads, infile, commands[i].second, status);
 		} else if (commands[i].first == "colourtriads") {
@@ -115804,7 +116076,7 @@ Tool_mint::Tool_mint(void) {
 	define("l|lowest=b",       "use the lowest note of a chord instead of the highest note");
 	define("x|cdata=b",        "label the spine **cdata-mint instead of **mint");
 	define("k|kern-tracks=s",  "process only the specified kern spines");
-	define("s|spine-tracks|spine|spines|track|tracks=s", "process only the specified spines");
+	define("s|spine|spines=s", "process only the specified spines");
 }
 
 
@@ -115844,6 +116116,9 @@ bool Tool_mint::run(HumdrumFile& infile, ostream& out) {
 }
 
 bool Tool_mint::run(HumdrumFile& infile) {
+	if (!infile.isValid()) {
+		return false;
+	}
 	initialize();
 	processFile(infile);
 	return true;
@@ -115863,8 +116138,8 @@ void Tool_mint::initialize(void) {
 	m_lowestQ   = getBoolean("lowest");
 	m_cdataQ    = getBoolean("cdata");
 
-	if (getBoolean("spine-tracks")) {
-		m_spineTracks = getString("spine-tracks");
+	if (getBoolean("spines")) {
+		m_spineTracks = getString("spines");
 	} else if (getBoolean("kern-tracks")) {
 		m_kernTracks = getString("kern-tracks");
 	}
@@ -115874,7 +116149,7 @@ void Tool_mint::initialize(void) {
 
 //////////////////////////////
 //
-// Tool_mint::processFile -- Insert a **mint spine after every processed
+// Tool_mint::processFile -- Add a **mint spine after every processed
 //    **kern spine, containing the melodic interval between the current
 //    note and the previous note attack in the same voice.
 //
@@ -115904,7 +116179,7 @@ void Tool_mint::processFile(HumdrumFile& infile) {
 	}
 
 	for (int i = 0; i < infile.getLineCount(); i++) {
-		analyzeLine(infile, i);
+		printLine(infile[i]);
 	}
 }
 
@@ -115912,28 +116187,60 @@ void Tool_mint::processFile(HumdrumFile& infile) {
 
 //////////////////////////////
 //
-// Tool_mint::analyzeLine -- Append a **mint spine after every processed
-//    **kern spine on the current line.
+// Tool_mint::printLine -- Print the line with a **mint token after every
+//    token of a processed **kern spine.  Mergers of the **mint subspines
+//    are printed on a line of their own, since they must not be adjacent
+//    to those of the **kern spine.
 //
 
-void Tool_mint::analyzeLine(HumdrumFile& infile, int line) {
-	if (!infile[line].hasSpines()) {
-		m_humdrum_text << infile[line] << "\n";
+void Tool_mint::printLine(HumdrumLine& line) {
+	if (!line.hasSpines()) {
+		m_humdrum_text << line << '\n';
 		return;
 	}
-	for (int i = 0; i < infile[line].getFieldCount(); i++) {
-		HTp token = infile.token(line, i);
-		if (!token->isKern() || !m_selectedKernSpines.at(token->getTrack())) {
-			m_humdrum_text << token;
-			if (i < infile[line].getFieldCount() - 1) {
-				m_humdrum_text << '\t';
-			}
+
+	vector<string> fields;
+	vector<string> mintMergers;
+	bool mintMergerQ = false;
+
+	int i = 0;
+	while (i < line.getFieldCount()) {
+		int track = line.token(i)->getTrack();
+		vector<HTp> subspines;
+		while ((i < line.getFieldCount()) && (line.token(i)->getTrack() == track)) {
+			subspines.push_back(line.token(i++));
+		}
+
+		for (HTp token : subspines) {
+			fields.push_back(*token);
+		}
+		addFollowingTokens(mintMergers, subspines, false);
+		if (!subspines[0]->isKern() || !m_selectedKernSpines.at(track)) {
 			continue;
 		}
-		i = processKernSpines(infile, line, i);
-		if (i < infile[line].getFieldCount() - 1) {
-			m_humdrum_text << '\t';
+		for (HTp token : subspines) {
+			fields.push_back(getMintToken(token));
+			mintMergerQ = mintMergerQ || token->isMergeInterpretation();
 		}
+		addFollowingTokens(mintMergers, subspines, true);
+	}
+
+	printFields(fields);
+	if (mintMergerQ) {
+		printFields(mintMergers);
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_mint::printFields --
+//
+
+void Tool_mint::printFields(const vector<string>& fields) {
+	for (int i = 0; i < (int)fields.size(); i++) {
+		m_humdrum_text << (i > 0 ? "\t" : "") << fields[i];
 	}
 	m_humdrum_text << '\n';
 }
@@ -115942,70 +116249,58 @@ void Tool_mint::analyzeLine(HumdrumFile& infile, int line) {
 
 //////////////////////////////
 //
-// Tool_mint::processKernSpines -- Print the tokens of a **kern spine
-//    (including any of its subspines) followed by the matching **mint
-//    analysis tokens.  Returns the field index of the last token that
-//    was processed on the line.
+// Tool_mint::addFollowingTokens -- Add the tokens that follow the given
+//    subspine tokens of a track on the line for the **mint mergers: null
+//    interpretations for the **kern spine, and the mergers for its **mint
+//    spine (deferredQ).
 //
 
-int Tool_mint::processKernSpines(HumdrumFile& infile, int line, int start) {
-	HTp token = infile.token(line, start);
-	int track = token->getTrack();
-	vector<HTp> toks;
-	toks.push_back(token);
-	for (int i = start + 1; i < infile[line].getFieldCount(); i++) {
-		HTp newtok = infile.token(line, i);
-		if (newtok->getTrack() == track) {
-			toks.push_back(newtok);
+void Tool_mint::addFollowingTokens(vector<string>& fields, const vector<HTp>& subspines, bool deferredQ) {
+	for (int i = 0; i < (int)subspines.size(); i++) {
+		HTp token = subspines[i];
+		bool mergeQ = token->isMergeInterpretation();
+		if (deferredQ && mergeQ) {
+			fields.push_back(*token);
+		} else if (token->isSplitInterpretation()) {
+			fields.insert(fields.end(), 2, "*");
+		} else if (token->isTerminateInterpretation()) {
 			continue;
-		}
-		break;
-	}
-
-	int toksize = (int)toks.size();
-
-	// print the **kern fields
-	for (int i = 0; i < toksize; i++) {
-		m_humdrum_text << toks[i];
-		m_humdrum_text << '\t';
-	}
-
-	// print the parallel **mint analysis fields
-	if (infile[line].isData()) {
-		for (int i = 0; i < toksize; i++) {
-			m_humdrum_text << getIntervalToken(toks[i]);
-			if (i < toksize - 1) {
-				m_humdrum_text << '\t';
-			}
-		}
-	} else if (infile[line].isLocalComment()) {
-		for (int i = 0; i < toksize; i++) {
-			m_humdrum_text << "!";
-			if (i < toksize - 1) {
-				m_humdrum_text << '\t';
-			}
-		}
-	} else if (infile[line].isInterpretation()) {
-		for (int i = 0; i < toksize; i++) {
-			if (toks[i]->compare(0, 2, "**") == 0) {
-				m_humdrum_text << (m_cdataQ ? "**cdata-mint" : "**mint");
-			} else {
-				m_humdrum_text << toks[i];
-			}
-			if (i < toksize - 1) {
-				m_humdrum_text << '\t';
-			}
-		}
-	} else if (infile[line].isBarline()) {
-		for (int i = 0; i < toksize; i++) {
-			m_humdrum_text << toks[0];
-			if (i < toksize - 1) {
-				m_humdrum_text << '\t';
-			}
+		} else if (mergeQ && (i > 0) && subspines[i-1]->isMergeInterpretation()) {
+			continue; // merged into the previous subspine
+		} else {
+			fields.push_back("*");
 		}
 	}
+}
 
-	return start + toksize - 1;
+
+
+//////////////////////////////
+//
+// Tool_mint::getMintToken -- Return the **mint token for a **kern token.
+//
+
+string Tool_mint::getMintToken(HTp token) {
+	if (token->isData()) {
+		return getIntervalToken(token);
+	}
+	if (token->isBarline()) {
+		return *token;
+	}
+	if (token->isCommentLocal()) {
+		return "!";
+	}
+	if (token->isExclusiveInterpretation()) {
+		return m_cdataQ ? "**cdata-mint" : "**mint";
+	}
+	if (token->isSplitInterpretation() || token->isExchangeInterpretation() || token->isTerminateInterpretation()) {
+		return *token;
+	}
+	if (token->isLabel() || token->isExpansionList()) {
+		// thru labels have to be present in every spine
+		return *token;
+	}
+	return "*";
 }
 
 
@@ -116026,13 +116321,10 @@ string Tool_mint::getIntervalToken(HTp token) {
 	if (token->isRest()) {
 		return "r";
 	}
-	if (!token->isNoteAttack()) {
-		// sustained note (tied continuation): no new interval to report
-		return ".";
-	}
 
 	int currPitch = getRepresentativeBase40Pitch(token);
-	if (currPitch == 0) {
+	if (currPitch <= 0) {
+		// tied continuation: no new interval to report
 		return ".";
 	}
 
@@ -116056,8 +116348,9 @@ string Tool_mint::getIntervalToken(HTp token) {
 
 	int absInterval = abs(interval);
 	int diatonic = Convert::base40IntervalToDiatonic(absInterval) + 1;
-	if (m_compoundQ) {
-		diatonic = ((diatonic - 1) % 7) + 1;
+	if (m_compoundQ && (diatonic > 8)) {
+		// reduce to the range 2-8 to keep the octave
+		diatonic = ((diatonic - 2) % 7) + 2;
 	}
 
 	if (m_diatonicQ) {
@@ -116079,11 +116372,10 @@ string Tool_mint::getIntervalToken(HTp token) {
 HTp Tool_mint::getPreviousAttackToken(HTp token) {
 	HTp current = token->getPreviousToken();
 	while (current) {
-		if (!current->isData() || current->isNull() || current->isRest() || !current->isNoteAttack()) {
-			current = current->getPreviousToken();
-			continue;
+		if (current->isData() && !current->isNull() && getRepresentativeBase40Pitch(current) > 0) {
+			return current;
 		}
-		return current;
+		current = current->getPreviousToken();
 	}
 	return NULL;
 }
@@ -116094,14 +116386,15 @@ HTp Tool_mint::getPreviousAttackToken(HTp token) {
 //
 // Tool_mint::getRepresentativeBase40Pitch -- Return the base-40 pitch that
 //    represents a (possibly chordal) **kern token: the highest pitch by
-//    default, or the lowest pitch if the -l option was given.
+//    default, or the lowest pitch if the -l option was given.  The pitch
+//    is negative if that note is a tied continuation.
 //
 
 int Tool_mint::getRepresentativeBase40Pitch(HTp token) {
 	vector<int> pitches = m_lowestQ ? token->getBase40PitchesSortLH() : token->getBase40PitchesSortHL();
 	for (int i = 0; i < (int)pitches.size(); i++) {
 		if (pitches[i] != 0) {
-			return abs(pitches[i]);
+			return pitches[i];
 		}
 	}
 	return 0;
