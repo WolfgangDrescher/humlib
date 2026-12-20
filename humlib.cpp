@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Sun Dec 20 18:58:58 UTC 2026
+// Last Modified: Sun Dec 20 20:59:30 UTC 2026
 // Filename:      min/humlib.cpp
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.cpp
 // Syntax:        C++11
@@ -149769,7 +149769,7 @@ int Tool_textract::detectGenreLineCount(HumdrumFile& infile) {
 		}
 		// Match the value right after the colon.
 		bool isSonnet = regex_search(line.begin() + key.size(), line.end(),
-				sonetto, std::regex_constants::match_continuous);
+				sonetto, regex_constants::match_continuous);
 		return isSonnet ? 14 : 0;
 	}
 	return 0;
