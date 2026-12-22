@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Sun Dec 20 21:30:34 UTC 2026
+// Last Modified: Tue Dec 22 20:24:27 UTC 2026
 // Filename:      min/humlib.cpp
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.cpp
 // Syntax:        C++11
@@ -27074,6 +27074,192 @@ void HumdrumFileContent::getMetricLevels(vector<double>& output,
 
 
 
+//////////////////////////////
+//
+// HumdrumFileContent::analyzeMetWeight -- Store the metric weight of the
+//    position of every data token (not on grace-note lines) in kern-like spines:
+//    token->getValue("auto", "metweight") is s, hs, w or u.
+//
+
+void HumdrumFileContent::analyzeMetWeight(void) {
+	if (m_analyses.m_metweight_analyzed) {
+		return;
+	}
+	m_analyses.m_metweight_analyzed = true;
+
+	// Tool_meter annotates the time signature and the position in the
+	// measure (including pickups) of every attack; "-r" also covers rests.
+	HumdrumFile& infile = static_cast<HumdrumFile&>(*this);
+	Tool_meter meterTool;
+	meterTool.process("meter -r");
+	meterTool.run(infile);
+
+	for (int i = 0; i < infile.getLineCount(); i++) {
+		// A line without duration only holds grace notes.
+		if (!infile[i].isData() || (infile[i].getDuration() == 0)) {
+			continue;
+		}
+		for (int j = 0; j < infile[i].getFieldCount(); j++) {
+			HTp token = infile.token(i, j);
+			if (!token->isKernLike()) {
+				continue;
+			}
+			token->setValue("auto", "metweight", getMetWeight(token));
+		}
+	}
+}
+
+
+
+//////////////////////////////
+//
+// HumdrumFileContent::getMetWeight -- Metric weight of a token, "u" if
+//    its time signature is unknown.
+//
+
+string HumdrumFileContent::getMetWeight(HTp token) {
+	int top = 0;
+	int bot = 0;
+	HumNum position;
+	if (!getMeterPosition(token, top, bot, position)) {
+		return "u";
+	}
+	return getMetWeight(top, bot, position);
+}
+
+
+
+//////////////////////////////
+//
+// HumdrumFileContent::getMeterPosition -- Time signature of a token and its
+//    distance from the start of the measure in quarter notes.  Tool_meter
+//    only annotates attacks and rests, so other tokens are placed relative
+//    to the one before them.
+//
+
+bool HumdrumFileContent::getMeterPosition(HTp token, int& top, int& bot, HumNum& position) {
+	HTp attack = token;
+	while (attack && !attack->getValueBool("auto", "hasData")) {
+		attack = attack->getPreviousToken();
+	}
+	if (!attack) {
+		return false;
+	}
+
+	top = attack->getValueInt("auto", "numerator");
+	bot = attack->getValueInt("auto", "denominator");
+	position = HumNum(attack->getValue("auto", "q"));
+
+	if ((attack != token) && (top > 0) && (bot > 0)) {
+		position += token->getDurationFromStart() - attack->getDurationFromStart();
+		HumNum measureDuration(top * 4, bot);
+		position -= measureDuration * (position / measureDuration).getInteger();
+	}
+	return true;
+}
+
+
+
+//////////////////////////////
+//
+// HumdrumFileContent::getMetWeight -- Derive the metric weight
+//    (strong/half-strong/weak/unclassified) of a position in the measure
+//    from the time signature.  "position" is Tool_meter's "q": the
+//    distance from the start of the measure in quarter notes.  It is
+//    converted into "beat", a 0-indexed count of main beats (quarter note
+//    in 4/4, dotted quarter in 6/8); a fractional beat (e.g. 1/3) is a
+//    subdivision within a beat.
+//
+//    Algorithm: split "beat" into a whole main-beat index and a leftover
+//    fraction.  Fraction 0 is a main beat: index 0 is strong, the beat
+//    starting the second half of the measure (only if mainBeatCount is
+//    even) is half-strong, every other main beat is weak.  A nonzero
+//    fraction is only classified (weak) for a compound meter with
+//    exactly 2 main beats (6/8), at its second/third eighth note
+//    (fraction 1/3 or 2/3); everything else is left unclassified.
+//
+
+string HumdrumFileContent::getMetWeight(int top, int bot, HumNum position) {
+	// Guard against an unset/unrecognized time signature (top or bot not
+	// yet known, e.g. before the first *M interpretation in the file) or
+	// a negative position (should not normally happen, but would break
+	// the arithmetic below if it did).
+	if ((top <= 0) || (bot <= 0) || (position < 0)) {
+		return "u";
+	}
+
+	// How many main beats does this measure have, and is the meter
+	// compound (does each main beat itself split into three)?  "multiple"
+	// and "remainder" are just top divided/modulo 3, reused below to
+	// test "is top a multiple of 3 that is greater than 3".
+	int multiple = top / 3;
+	int remainder = top % 3;
+	bool compound = (bot >= 8) && (multiple > 1) && (remainder == 0);
+
+	// Compound: 3 eighth notes per main beat, so top/3 main beats
+	// (6/8 -> 2, 9/8 -> 3, 12/8 -> 4).  Simple: one main beat per counted
+	// unit, so top main beats (4/4 -> 4, 3/4 -> 3, 6/4 -> 6).
+	int mainBeatCount = compound ? multiple : top;
+	if (mainBeatCount <= 0) {
+		// Defensive: cannot happen for a valid time signature (top > 0),
+		// but avoids a divide-by-zero-flavored mainBeatCount/2 below.
+		return "u";
+	}
+
+	// Convert the quarter-note position into main beats.
+	HumNum beat = position * HumNum(bot, 4);
+	if (compound) {
+		beat /= 3;
+	}
+
+	// Split "beat" (e.g. 4/3 for the second eighth note of the second
+	// compound beat) into its whole main-beat index (1) and the
+	// fraction of a beat left over (1/3).
+	int mainBeatIndex = beat.getInteger();
+	HumNum fraction = beat - HumNum(mainBeatIndex);
+
+	// A main-beat position (no leftover fraction):
+	if (fraction == 0) {
+		if (mainBeatIndex == 0) {
+			// The downbeat: always the strongest position of the measure.
+			return "s";
+		}
+		if (((mainBeatCount % 2) == 0) && (mainBeatIndex == mainBeatCount / 2)) {
+			// Exactly the main beat that starts the second half of the
+			// measure (only exists when there is an even number of main
+			// beats): the secondary/half-strong accent.
+			return "hs";
+		}
+		if (mainBeatIndex < mainBeatCount) {
+			// Any other in-range main beat: weak (e.g. beats 2 and 4 of
+			// a 4/4 measure).
+			return "w";
+		}
+		// mainBeatIndex >= mainBeatCount would mean the position is at or
+		// past the end of the measure; not expected in practice, but
+		// left unclassified rather than guessing a weight for it.
+		return "u";
+	}
+
+	// A position between main beats (nonzero fraction, some subdivision
+	// or syncopated offset).  Only give this a weight in the one case
+	// where the subdivision is itself a genuinely counted part of the
+	// meter: a compound meter with exactly 2 main beats (6/8), at the
+	// second or third eighth note of a beat (fraction 1/3 or 2/3).
+	if (compound && (mainBeatCount == 2) && ((fraction == HumNum(1, 3)) || (fraction == HumNum(2, 3)))) {
+		return "w";
+	}
+
+	// Everything else (a simple meter's "and" of the beat, the eighth-note
+	// subdivisions of 9/8 or 12/8, sixteenth notes and other deeper
+	// subdivisions, syncopated offbeats): not a notated counting position
+	// of this meter, so it is left unclassified.
+	return "u";
+}
+
+
+
+
 
 /////////////////////////////////
 //
@@ -33462,11 +33648,7 @@ bool HumdrumLine::equalChar(int index, char ch) const {
 	if (index < 0) {
 		return false;
 	}
-	if (((string)(*this))[index] == ch) {
-		return true;
-	} else {
-		return false;
-	}
+	return (*this)[index] == ch;
 }
 
 
@@ -34667,7 +34849,7 @@ char HumdrumLine::getChar(int index) const {
 	if (index >= (int)size()) {
 		return '\0';
 	}
-	return (((string)(*this))[index]);
+	return (*this)[index];
 }
 
 
@@ -36308,11 +36490,7 @@ bool HumdrumToken::equalChar(int index, char ch) const {
 	if (index < 0) {
 		return false;
 	}
-	if (((string)(*this))[index] == ch) {
-		return true;
-	} else {
-		return false;
-	}
+	return (*this)[index] == ch;
 }
 
 
@@ -50951,6 +51129,8 @@ void MxmlEvent::setBarlineStyle(xml_node node) {
 		reportMeasureStyleToOwner(MeasureStyle::RepeatBackward);
 	} else if (repeat == +1) {
 		reportMeasureStyleToOwner(MeasureStyle::RepeatForward);
+	} else if (barstyle == "none") {
+		reportMeasureStyleToOwner(MeasureStyle::Invisible);
 	}
 }
 
@@ -98090,7 +98270,7 @@ void Tool_fb::processFile(HumdrumFile& infile) {
 	lastNumbers.resize((int)grid.getVoiceCount());
 	vector<vector<int>> currentNumbers = {};
 
-	// Interate through the NoteGrid and fill the numbers vector with
+	// Iterate through the NoteGrid and fill the numbers vector with
 	// all generated FiguredBassNumbers
 	for (int i=0; i<(int)grid.getSliceCount(); i++) {
 		currentNumbers.clear();
@@ -98179,7 +98359,7 @@ void Tool_fb::processFile(HumdrumFile& infile) {
 			continue;
 		}
 
-		// Interate through each voice
+		// Iterate through each voice
 		for (int j=0; j<(int)grid.getVoiceCount(); j++) {
 			NoteCell* targetCell = grid.cell(j, i);
 
@@ -99113,6 +99293,8 @@ bool Tool_filter::run(HumdrumFileSet& infiles) {
 			RUNTOOL(metlev, infile, commands[i].second, status);
 		} else if (commands[i].first == "metpos") {
 			RUNTOOL(metpos, infile, commands[i].second, status);
+		} else if (commands[i].first == "metweight") {
+			RUNTOOL(metweight, infile, commands[i].second, status);
 		} else if (commands[i].first == "mint") { // humlib version of Humdrum Toolkit mint tool
 			RUNTOOL(mint, infile, commands[i].second, status);
 		} else if (commands[i].first == "mintx") { // humlib cli name
@@ -99121,6 +99303,8 @@ bool Tool_filter::run(HumdrumFileSet& infiles) {
 			RUNTOOL(modori, infile, commands[i].second, status);
 		} else if (commands[i].first == "msearch") {
 			RUNTOOL(msearch, infile, commands[i].second, status);
+		} else if (commands[i].first == "notemark") {
+			RUNTOOL(notemark, infile, commands[i].second, status);
 		} else if (commands[i].first == "nproof") {
 			RUNTOOL(nproof, infile, commands[i].second, status);
 		} else if (commands[i].first == "ordergps") {
@@ -108160,6 +108344,110 @@ void Tool_kernview::processFile(HumdrumFile& infile) {
 
 
 
+//////////////////////////////
+//
+// Tool_lnnr::Tool_lnnr -- Set the recognized options for the tool.
+//
+
+Tool_lnnr::Tool_lnnr(void) {
+	define("i|index=b", "output line indices instead of line numbers");
+	define("p|prepend=b", "add **lnnr spine as first spine");
+}
+
+
+
+//////////////////////////////
+//
+// Tool_lnnr::run -- Do the main work of the tool.
+//
+
+bool Tool_lnnr::run(HumdrumFileSet &infiles) {
+	bool status = true;
+	for (int i = 0; i < infiles.getCount(); i++) {
+		status &= run(infiles[i]);
+	}
+	return status;
+}
+
+bool Tool_lnnr::run(const string &indata, ostream &out) {
+	HumdrumFile infile(indata);
+	bool status = run(infile);
+	if (hasAnyText()) {
+		getAllText(out);
+	} else {
+		out << infile;
+	}
+	return status;
+}
+
+bool Tool_lnnr::run(HumdrumFile &infile, ostream &out) {
+	bool status = run(infile);
+	if (hasAnyText()) {
+		getAllText(out);
+	} else {
+		out << infile;
+	}
+	return status;
+}
+
+bool Tool_lnnr::run(HumdrumFile &infile) {
+	initialize();
+	processFile(infile);
+	return true;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_lnnr::initialize --
+//
+
+void Tool_lnnr::initialize(void) {
+	m_indexQ = getBoolean("index");
+	m_prependQ = getBoolean("prepend");
+}
+
+
+
+//////////////////////////////
+//
+// Tool_lnnr::processFile --
+//
+
+void Tool_lnnr::processFile(HumdrumFile& infile) {
+	vector<string> trackData = getTrackData(infile);
+	string exinterp = m_indexQ ? "**lnidx" : "**lnnr";
+	if (m_prependQ) {
+		infile.insertDataSpineBefore(1, trackData, ".", exinterp);
+	} else {
+		infile.appendDataSpine(trackData, ".", exinterp);
+	}
+	m_humdrum_text << infile;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_lnnr::getTrackData --
+//
+
+vector<string> Tool_lnnr::getTrackData(HumdrumFile& infile) {
+	vector<string> trackData;
+	trackData.resize(infile.getLineCount());
+
+	for (int i = 0; i < infile.getLineCount(); i++) {
+		HLp line = infile.getLine(i);
+		trackData[i] = m_indexQ ? to_string(line->getLineIndex()) : to_string(line->getLineNumber());
+	}
+
+	return trackData;
+}
+
+
+
+
 
 // #define QUARTER_CONVERT * 4
 #define QUARTER_CONVERT
@@ -116086,6 +116374,440 @@ vector<int> Tool_metpos::makeTemplate(int size, int base, const vector<int>& div
 	output[1] = 1;
 	return output;
 }
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::Tool_metweight -- Set the recognized options for the tool.
+//
+
+Tool_metweight::Tool_metweight(void) {
+	define("f|full=b",         "print full text labels (strong/half-strong/weak/unclassified) instead of abbreviations");
+	define("i|integer=b",      "print integer rank labels (1/2/3/4) instead of abbreviations");
+	define("x|cdata=b",        "label the spine **cdata-metweight instead of **metweight");
+	define("above=b",          "label the spine **adata-metweight to display the labels above the staff");
+	define("k|kern-tracks=s",  "process only the specified kern spines");
+	define("s|spine|spines=s", "process only the specified spines");
+	define("n|null=b",         "always use the null token . for unclassified positions");
+	define("t|tied=b",         "label secondary tied notes instead of giving them the null token .");
+	define("r|rests=b",        "label rests instead of giving them the null token .");
+	define("sustained=b",      "label sustained notes (null tokens and secondary tied notes) instead of giving them the null token .");
+	define("c|color=b",        "add a **color spine with a color for each weight class after every **metweight spine");
+	define("C|composite=b",    "add a **kern-comp spine (composite rhythm of all voices) below the voices and label only that spine");
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::run -- Do the main work of the tool.
+//
+
+bool Tool_metweight::run(HumdrumFileSet& infiles) {
+	bool status = true;
+	for (int i = 0; i < infiles.getCount(); i++) {
+		status &= run(infiles[i]);
+	}
+	return status;
+}
+
+bool Tool_metweight::run(const string& indata, ostream& out) {
+	HumdrumFile infile(indata);
+	bool status = run(infile);
+	if (hasAnyText()) {
+		getAllText(out);
+	} else {
+		out << infile;
+	}
+	return status;
+}
+
+bool Tool_metweight::run(HumdrumFile& infile, ostream& out) {
+	bool status = run(infile);
+	if (hasAnyText()) {
+		getAllText(out);
+	} else {
+		out << infile;
+	}
+	return status;
+}
+
+bool Tool_metweight::run(HumdrumFile& infile) {
+	if (!infile.isValid()) {
+		return false;
+	}
+	initialize();
+	processFile(infile);
+	return true;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::initialize --
+//
+
+void Tool_metweight::initialize(void) {
+	m_fullQ      = getBoolean("full");
+	m_integerQ   = getBoolean("integer");
+	m_cdataQ     = getBoolean("cdata");
+	#ifdef __EMSCRIPTEN__
+	// Display the labels as text below the staff in the browser.
+	m_cdataQ = true;
+	#endif
+	m_aboveQ     = getBoolean("above");
+	m_nullQ      = getBoolean("null");
+	m_tiedQ      = getBoolean("tied");
+	m_sustainedQ = getBoolean("sustained");
+	if (m_sustainedQ) {
+		m_tiedQ = true;
+	}
+	m_restsQ     = getBoolean("rests");
+	m_colorQ     = getBoolean("color");
+	m_compositeQ = getBoolean("composite");
+
+	if (getBoolean("spine")) {
+		m_spineTracks = getString("spine");
+	} else if (getBoolean("kern-tracks")) {
+		m_kernTracks = getString("kern-tracks");
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::processFile -- Insert a **metweight spine after every
+//    processed **kern spine, containing the metric weight of the current
+//    note attack.  With -C only a composite spine is added below the
+//    voices, and only that spine gets a **metweight spine.
+//
+
+void Tool_metweight::processFile(HumdrumFile& infile) {
+	if (m_compositeQ) {
+		addCompositeSpine(infile);
+	}
+
+	vector<HTp> voices;
+	getVoices(voices, infile);
+	if (voices.empty()) {
+		// Nothing to label, but pass the input on unchanged.
+		m_humdrum_text << infile;
+		return;
+	}
+
+	infile.analyzeMetWeight();
+
+	vector<vector<int>> results;
+	fillVoiceResults(results, infile, voices);
+
+	int format = FORMAT_ABBREVIATION;
+	if (m_integerQ) {
+		format = FORMAT_INTEGER;
+	} else if (m_fullQ) {
+		format = FORMAT_FULL;
+	}
+
+	// Insert each voice's spine right after its own track, processing from
+	// last to first so that earlier (not-yet-processed) voices' track
+	// numbers are not shifted by a later insertion.
+	string exinterp = "**metweight";
+	if (m_aboveQ) {
+		exinterp = "**adata-metweight";
+	} else if (m_cdataQ) {
+		exinterp = "**cdata-metweight";
+	}
+	vector<string> tokens;
+	for (int i = (int)voices.size() - 1; i >= 0; i--) {
+		int track = voices[i]->getTrack();
+		if (m_colorQ) {
+			// Inserted first so that the **metweight spine inserted below
+			// ends up between the voice and its **color spine.
+			formatWeights(tokens, results[i], FORMAT_COLOR);
+			infile.insertDataSpineAfter(track, tokens, ".", "**color");
+		}
+		formatWeights(tokens, results[i], format);
+		infile.insertDataSpineAfter(track, tokens, ".", exinterp);
+	}
+	infile.createLinesFromTokens();
+
+	// Enable usage in verovio (`!!!filter: metweight`)
+	m_humdrum_text << infile;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::addCompositeSpine -- -C option: replace the input with the
+//    output of the composite tool, which adds a **kern-comp spine (the merged
+//    rhythm of all voices) below the existing voices.  Without "-a" the
+//    composite spine is prepended, which places it below the input voices in
+//    the rendered score.
+//
+
+void Tool_metweight::addCompositeSpine(HumdrumFile& infile) {
+	if (infile.getKernSpineStartList().empty()) {
+		return;
+	}
+
+	stringstream composite;
+	Tool_composite compositeTool;
+	compositeTool.process("composite");
+	compositeTool.run(infile, composite);
+	infile.readString(composite.str());
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::getVoices -- The spines to label: with -C only the
+//    composite spine, otherwise the **kern spines selected by -k or -s (all
+//    of them when neither option is given).  The composite rhythm is always
+//    built from all **kern spines, so -k/-s do not apply in that mode.
+//
+
+void Tool_metweight::getVoices(vector<HTp>& voices, HumdrumFile& infile) {
+	voices.clear();
+
+	if (m_compositeQ) {
+		vector<HTp> spinestarts = infile.getKernLikeSpineStartList();
+		for (int i = 0; i < (int)spinestarts.size(); i++) {
+			if (*spinestarts[i] == "**kern-comp") {
+				voices.push_back(spinestarts[i]);
+			}
+		}
+		return;
+	}
+
+	int maxTrack = infile.getMaxTrack();
+
+	m_selectedKernSpines.resize(maxTrack + 1); // +1 since track=0 is not used
+	fill(m_selectedKernSpines.begin(), m_selectedKernSpines.end(), true);
+
+	vector<HTp> kernspines = infile.getKernSpineStartList();
+
+	// Calculate which input spines to process based on -k or -s option:
+	if (!m_kernTracks.empty()) {
+		vector<int> ktracks = Convert::extractIntegerList(m_kernTracks, (int)kernspines.size());
+		fill(m_selectedKernSpines.begin(), m_selectedKernSpines.end(), false);
+		for (int i = 0; i < (int)ktracks.size(); i++) {
+			int index = ktracks[i] - 1;
+			if ((index < 0) || (index >= (int)kernspines.size())) {
+				continue;
+			}
+			int track = kernspines.at(index)->getTrack();
+			m_selectedKernSpines.at(track) = true;
+		}
+	} else if (!m_spineTracks.empty()) {
+		fill(m_selectedKernSpines.begin(), m_selectedKernSpines.end(), false);
+		infile.makeBooleanTrackList(m_selectedKernSpines, m_spineTracks);
+	}
+
+	for (int i = 0; i < (int)kernspines.size(); i++) {
+		if (m_selectedKernSpines.at(kernspines[i]->getTrack())) {
+			voices.push_back(kernspines[i]);
+		}
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::fillVoiceResults -- Calculate the metric weight class of
+//    each selected **kern spine, one value per line.  Lines without a weight
+//    (non-data lines, null tokens, tie continuations) get 0 and unlabeled
+//    rests UNLABELED_REST, which are not weight classes; formatWeights()
+//    turns the classes into spine tokens.
+//
+
+void Tool_metweight::fillVoiceResults(vector<vector<int>>& results, HumdrumFile& infile,
+		const vector<HTp>& voices) {
+
+	int lineCount = infile.getLineCount();
+	results.clear();
+	results.resize(voices.size());
+	for (int v = 0; v < (int)voices.size(); v++) {
+		results[v].resize(lineCount, 0);
+	}
+
+	for (int i = 0; i < lineCount; i++) {
+		if (!infile[i].isData()) {
+			continue;
+		}
+		for (int v = 0; v < (int)voices.size(); v++) {
+			results[v][i] = getTokenWeightClass(infile, i, voices[v]->getTrack());
+		}
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::formatWeights -- Convert a voice's weight classes into the
+//    tokens of one data spine.  Positions without a weight get the null
+//    token ".", and so do unclassified positions when -n is given -- except
+//    in the **color spine, where a null token would make a note or rest
+//    keep the color of the previous note instead of leaving it uncolored.
+//
+
+void Tool_metweight::formatWeights(vector<string>& tokens, const vector<int>& weightClasses,
+		int format) {
+
+	bool colorQ = (format == FORMAT_COLOR);
+	bool nullUnclassifiedQ = m_nullQ && !colorQ;
+
+	tokens.clear();
+	tokens.resize(weightClasses.size());
+	for (int i = 0; i < (int)weightClasses.size(); i++) {
+		int weightClass = weightClasses[i];
+		if (colorQ && (weightClass == UNLABELED_REST)) {
+			weightClass = WEIGHT_UNCLASSIFIED;
+		}
+		if ((weightClass <= 0) || (nullUnclassifiedQ && (weightClass == WEIGHT_UNCLASSIFIED))) {
+			tokens[i] = ".";
+		} else {
+			tokens[i] = formatWeightClass(weightClass, format);
+		}
+	}
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::getTokenWeightClass -- Metric weight class of the track
+//    on this line, or 0 if it has none.  The sub-spines of a split spine
+//    share the metric position, so the first weight found is used.
+//
+
+int Tool_metweight::getTokenWeightClass(HumdrumFile& infile, int line, int track) {
+	int trackClass = 0;
+	for (int j = 0; j < infile[line].getFieldCount(); j++) {
+		HTp token = infile.token(line, j);
+		if (token->getTrack() != track) {
+			continue;
+		}
+		int weightClass = getTokenWeightClass(token);
+		if (weightClass > 0) {
+			return weightClass;
+		}
+		if (weightClass == UNLABELED_REST) {
+			trackClass = UNLABELED_REST;
+		}
+	}
+	return trackClass;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::getTokenWeightClass -- Metric weight class of a token,
+//    as stored by analyzeMetWeight().  Grace notes, tie continuations
+//    (without -t or --sustained) and null tokens (without --sustained) have no weight
+//    at all (0), rests without -r are UNLABELED_REST; unrecognized
+//    meters are WEIGHT_UNCLASSIFIED.
+//
+
+int Tool_metweight::getTokenWeightClass(HTp token) {
+	if (token->isGrace()) {
+		return 0;
+	}
+
+	if (token->isNull()) {
+		if (!m_sustainedQ) {
+			return 0;
+		}
+		HTp sustained = token->resolveNull();
+		if (!m_restsQ && sustained && sustained->isRest()) {
+			return UNLABELED_REST;
+		}
+	} else if (!m_restsQ && token->isRest()) {
+		return UNLABELED_REST;
+	} else if (!m_tiedQ && isTieContinuation(token)) {
+		// The continuation of a tie is not a new attack, so it has no
+		// metric weight of its own (-t restores labeling it anyway).
+		return 0;
+	}
+
+	string weight = token->getValue("auto", "metweight");
+	if (weight.empty()) {
+		return 0;
+	} else if (weight == "s") {
+		return WEIGHT_STRONG;
+	} else if (weight == "hs") {
+		return WEIGHT_HALF_STRONG;
+	} else if (weight == "w") {
+		return WEIGHT_WEAK;
+	}
+	return WEIGHT_UNCLASSIFIED;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::isTieContinuation -- True if every note of the token
+//    continues a tie (a chord can also contain new attacks).
+//
+
+bool Tool_metweight::isTieContinuation(HTp token) {
+	for (const string& note : token->getSubtokens()) {
+		if (!Convert::isKernSecondaryTiedNote(note)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_metweight::formatWeightClass -- Convert a weight class into one of
+//    its token representations: the abbreviations used by the **metweight
+//    spine by default, the full labels of -f, the integer ranks of -i, or
+//    the colors of the **color spine added by -c.
+//
+
+string Tool_metweight::formatWeightClass(int weightClass, int format) {
+	switch (format) {
+
+		case FORMAT_INTEGER:
+			return to_string(weightClass);
+
+		case FORMAT_FULL:
+			switch (weightClass) {
+				case WEIGHT_STRONG:      return "strong";
+				case WEIGHT_HALF_STRONG: return "half-strong";
+				case WEIGHT_WEAK:        return "weak";
+				default:                 return "unclassified";
+			}
+
+		case FORMAT_COLOR:
+			switch (weightClass) {
+				case WEIGHT_STRONG:      return "crimson";
+				case WEIGHT_HALF_STRONG: return "orange";
+				case WEIGHT_WEAK:        return "limegreen";
+				default:                 return "black";
+			}
+
+		default:
+			switch (weightClass) {
+				case WEIGHT_STRONG:      return "s";
+				case WEIGHT_HALF_STRONG: return "hs";
+				case WEIGHT_WEAK:        return "w";
+				default:                 return "u";
+			}
+	}
+}
+
 
 
 
@@ -126382,6 +127104,8 @@ Tool_myank::Tool_myank(void) {
 	define("d|double|dm|md|mdsep|mdseparator=b", "put double barline between non-consecutive measure segments");
 	define("m|b|measures|bars|measure|bar=s",    "measures to yank");
 	define("l|lines|line-range=s",               "line numbers range to yank (e.g. 40-50)");
+	define("p|pos|position-range=s",             "0-based position range in quarter notes to yank (e.g. 0-16)");
+	define("pos-exclude-end=b",                  "exclude data at the end position of --pos");
 	define("I|i|instrument=b",                   "Include instrument codes from start of data");
 	define("visible|not-invisible=b",            "do not make initial measure invisible");
 	define("B|noendbar=b",                       "do not print barline at end of data");
@@ -126475,44 +127199,18 @@ ostream& operator<<(ostream& out, MeasureInfo& info) {
 	out << "STOP_STYLE  = " << info.stopStyle << endl;
 	out << "START_STYLE = " << info.startStyle << endl;
 
-	for (int i=1; i<(int)info.sclef.size(); i++) {
-		out << "TRACK " << i << ":" << endl;
-		if (info.sclef[i].isValid()) {
-			out << "   START CLEF    = " << infile.token(info.sclef[i].x, info.sclef[i].y)       << endl;
+	for (int i=0; i<(int)info.sstates.size(); i++) {
+		for (int j=1; j<(int)info.sstates[i].size(); j++) {
+			if (info.sstates[i][j].isValid()) {
+				out << "   TRACK " << j << " START = " << infile.token(info.sstates[i][j].x, info.sstates[i][j].y) << endl;
+			}
 		}
-		if (info.skeysig[i].isValid()) {
-			out << "   START KEYSIG  = " << infile.token(info.skeysig[i].x, info.skeysig[i].y)   << endl;
-		}
-		if (info.skey[i].isValid()) {
-			out << "   START KEY     = " << infile.token(info.skey[i].x, info.skey[i].y)         << endl;
-		}
-		if (info.stimesig[i].isValid()) {
-			out << "   START TIMESIG = " << infile.token(info.stimesig[i].x, info.stimesig[i].y) << endl;
-		}
-		if (info.smet[i].isValid()) {
-			out << "   START MET     = " << infile.token(info.smet[i].x, info.smet[i].y)         << endl;
-		}
-		if (info.stempo[i].isValid()) {
-			out << "   START TEMPO   = " << infile.token(info.stempo[i].x, info.stempo[i].y)     << endl;
-		}
-
-		if (info.eclef[i].isValid()) {
-			out << "   END CLEF    = " << infile.token(info.eclef[i].x, info.eclef[i].y)       << endl;
-		}
-		if (info.ekeysig[i].isValid()) {
-			out << "   END KEYSIG  = " << infile.token(info.ekeysig[i].x, info.ekeysig[i].y)   << endl;
-		}
-		if (info.ekey[i].isValid()) {
-			out << "   END KEY     = " << infile.token(info.ekey[i].x, info.ekey[i].y)         << endl;
-		}
-		if (info.etimesig[i].isValid()) {
-			out << "   END TIMESIG = " << infile.token(info.etimesig[i].x, info.etimesig[i].y) << endl;
-		}
-		if (info.emet[i].isValid()) {
-			out << "   END MET     = " << infile.token(info.emet[i].x, info.emet[i].y)         << endl;
-		}
-		if (info.etempo[i].isValid()) {
-			out << "   END TEMPO   = " << infile.token(info.etempo[i].x, info.etempo[i].y)     << endl;
+	}
+	for (int i=0; i<(int)info.estates.size(); i++) {
+		for (int j=1; j<(int)info.estates[i].size(); j++) {
+			if (info.estates[i][j].isValid()) {
+				out << "   TRACK " << j << " END   = " << infile.token(info.estates[i][j].x, info.estates[i][j].y) << endl;
+			}
 		}
 	}
 
@@ -126563,12 +127261,13 @@ void Tool_myank::initialize(HumdrumFile& infile) {
 	m_section       =  getInteger("section");
 
 	m_lineRange     = getString("lines");
+	m_lineRangeQ    = getBoolean("lines") || getBoolean("pos");
 	m_hideStarting  = getBoolean("hide-starting");
 	m_hideEnding    = getBoolean("hide-ending");
 
 
 	if (!m_section) {
-		if (!(getBoolean("measures") || m_markQ) && !getBoolean("lines")) {
+		if (!(getBoolean("measures") || m_markQ) && !m_lineRangeQ) {
 			// if -m option is not given, then --mark option presumed
 			m_markQ = 1;
 			// cerr << "Error: the -m option is required" << endl;
@@ -126597,12 +127296,16 @@ void Tool_myank::processFile(HumdrumFile& infile) {
 
 	string measurestring = getString("measures");
 
-	if (getBoolean("lines")) {
+	if (getBoolean("pos")) {
+		m_lineRange = getLineRangeFromPositions(infile, getString("pos"));
+	}
+
+	if (m_lineRangeQ) {
 		int startLineNumber = getStartLineNumber();
 		int endLineNumber = getEndLineNumber();
-		if ((startLineNumber > endLineNumber) || (endLineNumber > infile.getLineCount())) {
-			// Disallow when end line number is bigger then line count or when
-			// start line number greather than end line number
+		if ((startLineNumber < 1) || (startLineNumber > endLineNumber) || (endLineNumber > infile.getLineCount())) {
+			// Disallow invalid line ranges
+			suppressHumdrumFileOutput();
 			return;
 		}
 		m_barNumbersPerLine = analyzeBarNumbers(infile);
@@ -126723,6 +127426,72 @@ int Tool_myank::getEndLineNumber(void) {
 		return hre.getMatchInt(2);
 	}
 	return -1;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_myank::getLineRangeFromPositions -- Convert a --pos range (quarter
+//    notes from start) into a --lines range of the data lines within it.
+//
+
+string Tool_myank::getLineRangeFromPositions(HumdrumFile& infile, const string& posRange) {
+	HumRegex hre;
+	string number = "(\\d+(?:\\+\\d+/\\d+|/\\d+)?|\\d*\\.\\d+)";
+	if (!hre.search(posRange, "^\\s*" + number + "\\s*-\\s*" + number + "\\s*$")) {
+		return "";
+	}
+	HumNum startPos = parsePosition(hre.getMatch(1));
+	HumNum endPos = parsePosition(hre.getMatch(2));
+	bool excludeEndQ = getBoolean("pos-exclude-end");
+	int startLineNumber = -1;
+	int endLineNumber = -1;
+	for (int i=0; i<infile.getLineCount(); i++) {
+		if (!infile[i].isData()) {
+			continue;
+		}
+		HumNum pos = infile[i].getDurationFromStart();
+		if ((pos > endPos) || (excludeEndQ && (pos == endPos))) {
+			break;
+		}
+		if (pos >= startPos) {
+			if (startLineNumber < 0) {
+				startLineNumber = infile[i].getLineNumber();
+			}
+			endLineNumber = infile[i].getLineNumber();
+		}
+	}
+	if (startLineNumber < 0) {
+		return "";
+	}
+	return to_string(startLineNumber) + "-" + to_string(endLineNumber);
+}
+
+
+
+//////////////////////////////
+//
+// Tool_myank::parsePosition -- Parse integer, fraction (3/2), mixed (1+1/2)
+//    or decimal (1.5) position.
+//
+
+HumNum Tool_myank::parsePosition(const string& value) {
+	HumRegex hre;
+	if (hre.search(value, "^(\\d+)\\+(\\d+/\\d+)$")) {
+		return parsePosition(hre.getMatch(1)) + parsePosition(hre.getMatch(2));
+	}
+	if (hre.search(value, "^(\\d*)\\.(\\d+)$")) {
+		string fraction = hre.getMatch(2);
+		int denominator = 1;
+		for (int i=0; i<(int)fraction.size(); i++) {
+			denominator *= 10;
+		}
+		return HumNum(stoi(hre.getMatch(1) + fraction), denominator);
+	}
+	HumNum output;
+	output.setValue(value);
+	return output;
 }
 
 
@@ -126979,11 +127748,10 @@ void Tool_myank::myank(HumdrumFile& infile, vector<MeasureInfo>& outmeasures) {
 	int measurestart = 1;
 	int lastbarnum = -1;
 	int barnum = -1;
-	int datastart = 0;
 	int bartextcount = 0;
 	bool startLineHandled = false;
 
-	int lastLineIndex = getBoolean("lines") ? getEndLineNumber() - 1 : outmeasures[outmeasures.size() - 1].stop;
+	int lastLineIndex = m_lineRangeQ ? getEndLineNumber() - 1 : outmeasures[outmeasures.size() - 1].stop;
 
 	// Find the actual last line of the selected section that is a line with
 	// data tokens
@@ -127011,7 +127779,7 @@ void Tool_myank::myank(HumdrumFile& infile, vector<MeasureInfo>& outmeasures) {
 	int startLineNumber = getStartLineNumber();
 	int endLineNumber = getEndLineNumber();
 
-	if (getBoolean("lines")) {
+	if (m_lineRangeQ) {
 		int firstDataLineIndex = -1;
 		for (int b = startLineNumber - 1; b <= endLineNumber - 1; b++) {
 			if (infile.getLine(b)->isData()) {
@@ -127046,30 +127814,26 @@ void Tool_myank::myank(HumdrumFile& infile, vector<MeasureInfo>& outmeasures) {
 		} else {
 			reconcileStartingPosition(infile, outmeasures[0].start);
 		}
-		int startLine = getBoolean("lines") ? std::max(startLineNumber-1, outmeasures[h].start)
+		int startLine = m_lineRangeQ ? std::max(startLineNumber-1, outmeasures[h].start)
 			: outmeasures[h].start;
-		int endLine = getBoolean("lines") ? std::min(endLineNumber, outmeasures[h].stop)
+		int endLine = m_lineRangeQ ? std::min(endLineNumber, outmeasures[h].stop)
 			: outmeasures[h].stop;
+		setStartStatesAtLine(infile, outmeasures[h], startLine);
 		for (i=startLine; i<endLine; i++) {
 			counter++;
 			if ((!printed) && ((mcount == 0) || (counter == 2))) {
-				if ((datastart == 0) && outmeasures[h].num == 0) {
-					// not ideal setup...
-					datastart = 1;
-				} else{
-					// Fix adjustGlobalInterpretations when line is a global comment
-					int nextLineIndexWithSpines = i;
-					if (infile.getLine(i)->isCommentGlobal()) {
-						for (int d = i; d <= endLineNumber - 1; d++) {
-							if (!infile.getLine(d)->isCommentGlobal()) {
-								nextLineIndexWithSpines = d;
-								break;
-							}
+				// Fix adjustGlobalInterpretations when line is a global comment
+				int nextLineIndexWithSpines = i;
+				if (infile.getLine(i)->isCommentGlobal()) {
+					for (int d = i; d <= endLineNumber - 1; d++) {
+						if (!infile.getLine(d)->isCommentGlobal()) {
+							nextLineIndexWithSpines = d;
+							break;
 						}
 					}
-					adjustGlobalInterpretations(infile, nextLineIndexWithSpines, outmeasures, h);
-					printed = 1;
 				}
+				adjustGlobalInterpretations(infile, nextLineIndexWithSpines, outmeasures, h);
+				printed = 1;
 			}
 			if (infile[i].isData() && (mcount == 0)) {
 				mcount++;
@@ -127111,7 +127875,7 @@ void Tool_myank::myank(HumdrumFile& infile, vector<MeasureInfo>& outmeasures) {
 		lastbarnum = barnum;
 	}
 
-	if (getBoolean("lines") && (lastDataLine >= 0) &&
+	if (m_lineRangeQ && (lastDataLine >= 0) &&
 			(infile.getLine(lastDataLine)->getDurationToBarline() > infile.getLine(lastDataLine)->getDuration())) {
 		m_nolastbarQ = true;
 	}
@@ -127214,449 +127978,125 @@ void Tool_myank::collapseSpines(HumdrumFile& infile, int line) {
 
 //////////////////////////////
 //
-// Tool_myank::adjustGlobalInterpretations --
+// Tool_myank::adjustGlobalInterpretations -- print tracked interpretations
+//     that differ from the end of the previous segment.
 //
 
 void Tool_myank::adjustGlobalInterpretations(HumdrumFile& infile, int ii,
 		vector<MeasureInfo>& outmeasures, int index) {
 
-	if (index <= 0) {
-		adjustGlobalInterpretationsStart(infile, ii, outmeasures, index);
-		return;
-	}
-
-	// the following lines will not work when non-contiguous measures are
-	// elided.
-	//   if (!infile[ii].isInterpretation()) {
-	//      return;
-	//   }
-
-	int clefQ    = 0;
-	int keysigQ  = 0;
-	int keyQ     = 0;
-	int timesigQ = 0;
-	int metQ     = 0;
-	int tempoQ   = 0;
-
-	int x, y;
-	int xo, yo;
-
-	int tracks = infile.getMaxTrack();
-
-	// these lines may cause bugs, but they get rid of zeroth measure
-	// problem.
-// ggg
-//   if ((outmeasures.size() > 1) && (outmeasures[index-1].num == 0)) {
-//      return;
-//   }
-//   if ((outmeasures.size() > 0) && (outmeasures[index].num == 0)) {
-//      return;
-//   }
-
-	for (int i=1; i<=tracks; i++) {
-		if (!clefQ && (outmeasures[index].sclef.size() > 0)) {
-			x  = outmeasures[index].sclef[i].x;
-			y  = outmeasures[index].sclef[i].y;
-			xo = outmeasures[index-1].eclef[i].x;
-			yo = outmeasures[index-1].eclef[i].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					clefQ = 1;
-				}
-			}
-		}
-
-		if (!keysigQ && (outmeasures[index].skeysig.size() > 0)) {
-			x  = outmeasures[index].skeysig[i].x;
-			y  = outmeasures[index].skeysig[i].y;
-			xo = outmeasures[index-1].ekeysig[i].x;
-			yo = outmeasures[index-1].ekeysig[i].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					keysigQ = 1;
-				}
-			}
-		}
-
-		if (!keyQ && (outmeasures[index].skey.size() > 0)) {
-			x  = outmeasures[index].skey[i].x;
-			y  = outmeasures[index].skey[i].y;
-			xo = outmeasures[index-1].ekey[i].x;
-			yo = outmeasures[index-1].ekey[i].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					keyQ = 1;
-				}
-			}
-		}
-
-		if (!timesigQ && (outmeasures[index].stimesig.size() > 0)) {
-			x  = outmeasures[index].stimesig[i].x;
-			y  = outmeasures[index].stimesig[i].y;
-			xo = outmeasures[index-1].etimesig[i].x;
-			yo = outmeasures[index-1].etimesig[i].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					timesigQ = 1;
-				}
-			}
-		}
-
-		if (!metQ && (outmeasures[index].smet.size() > 0)) {
-			x  = outmeasures[index].smet[i].x;
-			y  = outmeasures[index].smet[i].y;
-			xo = outmeasures[index-1].emet[i].x;
-			yo = outmeasures[index-1].emet[i].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					metQ = 1;
-				}
-			}
-		}
-
-		if (!tempoQ && (outmeasures[index].stempo.size() > 0)) {
-			x  = outmeasures[index].stempo[i].x;
-			y  = outmeasures[index].stempo[i].y;
-			xo = outmeasures[index-1].etempo[i].x;
-			yo = outmeasures[index-1].etempo[i].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					tempoQ = 1;
-				}
-			}
-		}
-	}
-
-	int track;
-
-	if (clefQ) {
+	for (int state=0; state<(int)m_stateRegexes.size(); state++) {
+		string line;
+		bool changed = false;
 		for (int i=0; i<infile[ii].getFieldCount(); i++) {
-			track = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].sclef[track].x;
-			y  = outmeasures[index].sclef[track].y;
-			xo = outmeasures[index-1].eclef[track].x;
-			yo = outmeasures[index-1].eclef[track].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					m_humdrum_text << infile.token(x, y);
-				} else {
-					m_humdrum_text << "*";
-				}
-			} else {
-				m_humdrum_text << "*";
+			int track = infile.token(ii, i)->getTrack();
+			string text = getStateChange(infile, outmeasures, index, state, track);
+			if (!text.empty()) {
+				changed = true;
 			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
+			if (i > 0) {
+				line += "\t";
 			}
+			line += text.empty() ? "*" : text;
 		}
-		m_humdrum_text << "\n";
-	}
-
-	if (keysigQ) {
-		for (int i=0; i<infile[ii].getFieldCount(); i++) {
-			track = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].skeysig[track].x;
-			y  = outmeasures[index].skeysig[track].y;
-			xo = outmeasures[index-1].ekeysig[track].x;
-			yo = outmeasures[index-1].ekeysig[track].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					m_humdrum_text << infile.token(x, y);
-				} else {
-					m_humdrum_text << "*";
-				}
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
+		if (changed) {
+			m_humdrum_text << line << "\n";
 		}
-		m_humdrum_text << "\n";
 	}
-
-	if (keyQ) {
-		for (int i=0; i<infile[ii].getFieldCount(); i++) {
-			track = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].skey[track].x;
-			y  = outmeasures[index].skey[track].y;
-			xo = outmeasures[index-1].ekey[track].x;
-			yo = outmeasures[index-1].ekey[track].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					m_humdrum_text << infile.token(x, y);
-				} else {
-					m_humdrum_text << "*";
-				}
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
-	}
-
-	if (timesigQ) {
-		for (int i=0; i<infile[ii].getFieldCount(); i++) {
-			track = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].stimesig[track].x;
-			y  = outmeasures[index].stimesig[track].y;
-			xo = outmeasures[index-1].etimesig[track].x;
-			yo = outmeasures[index-1].etimesig[track].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					m_humdrum_text << infile.token(x, y);
-				} else {
-					m_humdrum_text << "*";
-				}
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
-	}
-
-	if (metQ) {
-		for (int i=0; i<infile[ii].getFieldCount(); i++) {
-			track = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].smet[track].x;
-			y  = outmeasures[index].smet[track].y;
-			xo = outmeasures[index-1].emet[track].x;
-			yo = outmeasures[index-1].emet[track].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					m_humdrum_text << infile.token(x, y);
-				} else {
-					m_humdrum_text << "*";
-				}
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
-	}
-
-	if (tempoQ) {
-		for (int i=0; i<infile[ii].getFieldCount(); i++) {
-			track = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].stempo[track].x;
-			y  = outmeasures[index].stempo[track].y;
-			xo = outmeasures[index-1].etempo[track].x;
-			yo = outmeasures[index-1].etempo[track].y;
-			if ((x>=0)&&(y>=0)&&(xo>=0)&&(yo>=0)) {
-				if (*infile.token(x, y) != *infile.token(xo, yo)) {
-					m_humdrum_text << infile.token(x, y);
-				} else {
-					m_humdrum_text << "*";
-				}
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
-	}
-
 }
 
 
 
 //////////////////////////////
 //
-// Tool_myank::adjustGlobalInterpretationsStart --
+// Tool_myank::getStateChange -- return the text of a tracked state if it
+//     has to be printed at the start of the segment, otherwise "".
 //
 
-void Tool_myank::adjustGlobalInterpretationsStart(HumdrumFile& infile, int ii,
-		vector<MeasureInfo>& outmeasures, int index) {
-	if (index != 0) {
-		cerr << "Error in adjustGlobalInterpetationsStart" << endl;
-		exit(1);
+string Tool_myank::getStateChange(HumdrumFile& infile, vector<MeasureInfo>& outmeasures,
+		int index, int state, int track) {
+	auto getText = [&](vector<vector<MyCoord>>& states) {
+		bool exists = (state < (int)states.size()) && (track < (int)states[state].size());
+		MyCoord coord = exists ? states[state][track] : MyCoord();
+		return coord.isValid() ? string(*infile.token(coord.x, coord.y)) : string();
+	};
+
+	auto isActive = [](const string& text) {
+		return !text.empty() && (text.compare(0, 2, "*X") != 0);
+	};
+
+	string current = getText(outmeasures[index].sstates);
+	string previous = (index > 0) ? getText(outmeasures[index-1].estates) : "";
+	if (!isActive(current)) {
+		if (!isActive(previous)) {
+			return "";
+		}
+		// close a state left open by the previous segment, e.g. *X8va
+		string cancel = "*X" + previous.substr(1);
+		HumRegex hre;
+		return hre.search(cancel, m_stateRegexes[state]) ? cancel : current;
 	}
+	return (current != previous) ? current : "";
+}
 
-	int i;
 
-	int clefQ    = 0;
-	int keysigQ  = 0;
-	int keyQ     = 0;
-	int timesigQ = 0;
-	int metQ     = 0;
-	int tempoQ   = 0;
 
-	int x, y;
+//////////////////////////////
+//
+// Tool_myank::setStartStatesAtLine -- set the starting states of the measure
+//     to those at the line, for a line range starting inside the measure.
+//
 
-	// ignore the zeroth measure
-	// (may not be proper).
-// ggg
-	if (outmeasures[index].num == 0) {
-		return;
-	}
-
-	int tracks = infile.getMaxTrack();
-
-	for (i=1; i<=tracks; i++) {
-
-		if (!clefQ) {
-			x  = outmeasures[index].sclef[i].x;
-			y  = outmeasures[index].sclef[i].y;
-
-			if ((x>=0)&&(y>=0)) {
-				clefQ = 1;
-			}
+void Tool_myank::setStartStatesAtLine(HumdrumFile& infile, MeasureInfo& measure, int line) {
+	for (int i=measure.start; i<line; i++) {
+		if (!infile[i].isInterpretation()) {
+			continue;
 		}
-
-		if (!keysigQ) {
-			x  = outmeasures[index].skeysig[i].x;
-			y  = outmeasures[index].skeysig[i].y;
-			if ((x>=0)&&(y>=0)) {
-				keysigQ = 1;
+		for (int j=0; j<infile[i].getFieldCount(); j++) {
+			HTp token = infile.token(i, j);
+			int state = getStateIndex(token);
+			int track = token->getTrack();
+			if ((state < 0) || (state >= (int)measure.sstates.size())) {
+				continue;
 			}
-		}
-
-		if (!keyQ) {
-			x  = outmeasures[index].skey[i].x;
-			y  = outmeasures[index].skey[i].y;
-			if ((x>=0)&&(y>=0)) {
-				keyQ = 1;
-			}
-		}
-
-		if (!timesigQ) {
-			x  = outmeasures[index].stimesig[i].x;
-			y  = outmeasures[index].stimesig[i].y;
-			if ((x>=0)&&(y>=0)) {
-				timesigQ = 1;
-			}
-		}
-
-		if (!metQ) {
-			x  = outmeasures[index].smet[i].x;
-			y  = outmeasures[index].smet[i].y;
-			if ((x>=0)&&(y>=0)) {
-				metQ = 1;
-			}
-		}
-
-		if (!tempoQ) {
-			x  = outmeasures[index].stempo[i].x;
-			y  = outmeasures[index].stempo[i].y;
-			if ((x>=0)&&(y>=0)) {
-				tempoQ = 1;
-			}
+			measure.sstates[state][track].x = i;
+			measure.sstates[state][track].y = j;
 		}
 	}
+}
 
-	int ptrack;
 
-	if (clefQ) {
-		for (i=0; i<infile[ii].getFieldCount(); i++) {
-			ptrack = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].sclef[ptrack].x;
-			y  = outmeasures[index].sclef[ptrack].y;
-			if ((x>=0)&&(y>=0)) {
-				m_humdrum_text << infile.token(x, y);
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
-	}
 
-	if (keysigQ) {
-		for (i=0; i<infile[ii].getFieldCount(); i++) {
-			ptrack = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].skeysig[ptrack].x;
-			y  = outmeasures[index].skeysig[ptrack].y;
-			if ((x>=0)&&(y>=0)) {
-				m_humdrum_text << infile.token(x, y);
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
-	}
+//////////////////////////////
+//
+// Tool_myank::isSpineWithKeyDesignation -- true for non-staff spines
+//     whose data depends on the key designation.
+//
 
-	if (keyQ) {
-		for (i=0; i<infile[ii].getFieldCount(); i++) {
-			ptrack = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].skey[ptrack].x;
-			y  = outmeasures[index].skey[ptrack].y;
-			if ((x>=0)&&(y>=0)) {
-				m_humdrum_text << infile.token(x, y);
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
-	}
+bool Tool_myank::isSpineWithKeyDesignation(HTp token) {
+	return token->isDataType("**deg") || token->isDataType("**degree")
+			|| token->isDataType("**harm");
+}
 
-	if (timesigQ) {
-		for (i=0; i<infile[ii].getFieldCount(); i++) {
-			ptrack = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].stimesig[ptrack].x;
-			y  = outmeasures[index].stimesig[ptrack].y;
-			if ((x>=0)&&(y>=0)) {
-				m_humdrum_text << infile.token(x, y);
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
-	}
-	if (metQ) {
-		for (i=0; i<infile[ii].getFieldCount(); i++) {
-			ptrack = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].smet[ptrack].x;
-			y  = outmeasures[index].smet[ptrack].y;
-			if ((x>=0)&&(y>=0)) {
-				m_humdrum_text << infile.token(x, y);
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
-	}
 
-	if (tempoQ) {
-		for (i=0; i<infile[ii].getFieldCount(); i++) {
-			ptrack = infile.token(ii, i)->getTrack();
-			x  = outmeasures[index].stempo[ptrack].x;
-			y  = outmeasures[index].stempo[ptrack].y;
-			if ((x>=0)&&(y>=0)) {
-				m_humdrum_text << infile.token(x, y);
-			} else {
-				m_humdrum_text << "*";
-			}
-			if (i < infile[ii].getFieldCount()-1) {
-				m_humdrum_text << "\t";
-			}
-		}
-		m_humdrum_text << "\n";
+
+//////////////////////////////
+//
+// Tool_myank::getStateIndex -- index of the tracked state the token
+//     belongs to, or -1.
+//
+
+int Tool_myank::getStateIndex(HTp token) {
+	if (!token->isStaff() && !isSpineWithKeyDesignation(token)) {
+		return -1;
 	}
+	HumRegex hre;
+	for (int i=0; i<(int)m_stateRegexes.size(); i++) {
+		if (hre.search(token, m_stateRegexes[i])) {
+			return i;
+		}
+	}
+	return -1;
 }
 
 
@@ -128113,6 +128553,11 @@ void Tool_myank::printStarting(HumdrumFile& infile) {
 
 	int hasI = 0;
 
+	// tracked states like *ITrd are printed by adjustGlobalInterpretations
+	auto isInstrument = [&](HTp token) {
+		return (token->compare(0, 2, "*I") == 0) && (getStateIndex(token) < 0);
+	};
+
 	if (m_instrumentQ) {
 		// print any tandem interpretations which start with *I found
 		// at the start of the data before measures, notes, or any
@@ -128132,14 +128577,14 @@ void Tool_myank::printStarting(HumdrumFile& infile) {
 			}
 			hasI = 0;
 			for (j=0; j<infile[i].getFieldCount(); j++) {
-				if (infile.token(i, j)->compare(0, 2, "*I") == 0) {
+				if (isInstrument(infile.token(i, j))) {
 					hasI = 1;
 					break;
 				}
 			}
 			if (hasI) {
 				for (j=0; j<infile[i].getFieldCount(); j++) {
-					if (infile.token(i, j)->compare(0, 2, "*I") == 0) {
+					if (isInstrument(infile.token(i, j))) {
 						m_humdrum_text << infile.token(i, j);
 					} else {
 						m_humdrum_text << "*";
@@ -128319,7 +128764,7 @@ void Tool_myank::getMeasureStartStop(vector<MeasureInfo>& measurelist, HumdrumFi
 	}
 
 	// allow "myank -l" when there are no measure numbers
-	if (getBoolean("lines") && measurelist.size() == 0) {
+	if (m_lineRangeQ && measurelist.size() == 0) {
 		current.clear();
 		current.num = 0;
 		current.start = 0;
@@ -128495,7 +128940,7 @@ void Tool_myank::expandMeasureOutList(vector<MeasureInfo>& measureout,
 			minmeasure = measurein[i].num;
 		}
 	}
-	if (maxmeasure <= 0 && !getBoolean("lines")) {
+	if (maxmeasure <= 0 && !m_lineRangeQ) {
 		cerr << "Error: There are no measure numbers present in the data" << endl;
 		exit(1);
 	}
@@ -128573,38 +129018,23 @@ void Tool_myank::expandMeasureOutList(vector<MeasureInfo>& measureout,
 
 void Tool_myank::fillGlobalDefaults(HumdrumFile& infile, vector<MeasureInfo>& measurein,
 		vector<int>& inmap) {
-	int i, j;
 	HumRegex hre;
 
 	int tracks = infile.getMaxTrack();
-	// cerr << "MAX TRACKS " << tracks << " ===============================" << endl;
-
-	vector<MyCoord> currclef(tracks+1);
-	vector<MyCoord> currkeysig(tracks+1);
-	vector<MyCoord> currkey(tracks+1);
-	vector<MyCoord> currtimesig(tracks+1);
-	vector<MyCoord> currmet(tracks+1);
-	vector<MyCoord> currtempo(tracks+1);
-
-	MyCoord undefMyCoord;
-	undefMyCoord.clear();
-
-	fill(currclef.begin(), currclef.end(), undefMyCoord);
-	fill(currkeysig.begin(), currkeysig.end(), undefMyCoord);
-	fill(currkey.begin(), currkey.end(), undefMyCoord);
-	fill(currtimesig.begin(), currtimesig.end(), undefMyCoord);
-	fill(currmet.begin(), currmet.end(), undefMyCoord);
-	fill(currtempo.begin(), currtempo.end(), undefMyCoord);
+	vector<vector<MyCoord>> states(m_stateRegexes.size(), vector<MyCoord>(tracks+1));
 
 	int currmeasure = -1;
 	int lastmeasure = -1;
 	int datafound   = 0;
-	int track;
 	int thingy = 0;
 
-	for (i=0; i<infile.getLineCount(); i++) {
+	for (int i=0; i<infile.getLineCount(); i++) {
 		if ((currmeasure == -1) && (thingy == 0) && infile[i].isData()) {
 			currmeasure = 0;
+			// pickup measure starts at its first data line
+			if (!inmap.empty() && (inmap[0] >= 0)) {
+				measurein[inmap[0]].sstates = states;
+			}
 		}
 		if (infile[i].isBarline()) {
 			if (!hre.search(infile.token(i, 0), "(\\d+)", "")) {
@@ -128614,12 +129044,7 @@ void Tool_myank::fillGlobalDefaults(HumdrumFile& infile, vector<MeasureInfo>& me
 
 			// store state of global music values at end of measure
 			if (currmeasure >= 0) {
-				measurein[inmap[currmeasure]].eclef    = currclef;
-				measurein[inmap[currmeasure]].ekeysig  = currkeysig;
-				measurein[inmap[currmeasure]].ekey     = currkey;
-				measurein[inmap[currmeasure]].etimesig = currtimesig;
-				measurein[inmap[currmeasure]].emet     = currmet;
-				measurein[inmap[currmeasure]].etempo   = currtempo;
+				measurein[inmap[currmeasure]].estates = states;
 			}
 
 			lastmeasure = currmeasure;
@@ -128633,83 +129058,26 @@ void Tool_myank::fillGlobalDefaults(HumdrumFile& infile, vector<MeasureInfo>& me
 					datafound = 0;
 					break;
 				}
-// cerr << "CURRCLEF: ";
-// for (int z=0; z<(int)currclef.size(); z++) {
-// cerr << "(" << currclef[z].x << "," << currclef[z].y << ") ";
-// }
-// cerr << endl;
-				measurein[inmap[currmeasure]].sclef    = currclef;
-				measurein[inmap[currmeasure]].skeysig  = currkeysig;
-				measurein[inmap[currmeasure]].skey     = currkey;
-				measurein[inmap[currmeasure]].stimesig = currtimesig;
-				// measurein[inmap[currmeasure]].smet     = metstates[i];
-				measurein[inmap[currmeasure]].smet     = currmet;
-				measurein[inmap[currmeasure]].stempo   = currtempo;
+				measurein[inmap[currmeasure]].sstates = states;
 			}
 
 			datafound   = 0;
 			continue;
 		}
 		if (infile[i].isInterpretation()) {
-			for (j=0; j<infile[i].getFieldCount(); j++) {
-				if (!infile.token(i, j)->isKern()) {
+			for (int j=0; j<infile[i].getFieldCount(); j++) {
+				HTp token = infile.token(i, j);
+				int state = getStateIndex(token);
+				if (state < 0) {
 					continue;
 				}
-				track = infile.token(i, j)->getTrack();
-
+				int track = token->getTrack();
+				// printed with the lines of the measure itself
 				if ((datafound == 0) && (lastmeasure >= 0)) {
-					if (infile.token(i, j)->compare(0, 5, "*clef") == 0) {
-						measurein[inmap[currmeasure]].sclef[track].x = -1;
-						measurein[inmap[currmeasure]].sclef[track].y = -1;
-					} else if (hre.search(infile.token(i, j), "^\\*k\\[.*\\]", "")) {
-						measurein[inmap[currmeasure]].skeysig[track].x = -1;
-						measurein[inmap[currmeasure]].skeysig[track].y = -1;
-					} else if (hre.search(infile.token(i, j), "^\\*[A-G][#-]?:", "i")) {
-						measurein[inmap[currmeasure]].skey[track].x = -1;
-						measurein[inmap[currmeasure]].skey[track].y = -1;
-					} else if (hre.search(infile.token(i, j), R"(^\*M\d+/\d+)")) {
-						measurein[inmap[currmeasure]].stimesig[track].x = -1;
-						measurein[inmap[currmeasure]].stimesig[track].y = -1;
-					} else if (hre.search(infile.token(i, j), R"(^\*met\(.*\))")) {
-						measurein[inmap[currmeasure]].smet[track].x = -1;
-						measurein[inmap[currmeasure]].smet[track].y = -1;
-					} else if (hre.search(infile.token(i, j), "^\\*MM\\d+", "i")) {
-						measurein[inmap[currmeasure]].stempo[track].x = -1;
-						measurein[inmap[currmeasure]].stempo[track].y = -1;
-					}
+					measurein[inmap[currmeasure]].sstates[state][track].clear();
 				}
-
-				if (infile.token(i, j)->compare(0, 5, "*clef") == 0) {
-					currclef[track].x = i;
-					currclef[track].y = j;
-					continue;
-				}
-				if (hre.search(infile.token(i, j), R"(^\*k\[.*\])")) {
-					currkeysig[track].x = i;
-					currkeysig[track].y = j;
-					continue;
-				}
-				if (hre.search(infile.token(i, j), "^\\*[A-G][#-]?:", "i")) {
-					currkey[track].x = i;
-					currkey[track].y = j;
-					continue;
-				}
-				if (hre.search(infile.token(i, j), R"(^\*M\d+/\d+)")) {
-					currtimesig[track].x = i;
-					currtimesig[track].y = j;
-					continue;
-				}
-				if (hre.search(infile.token(i, j), R"(^\*met\(.*\))")) {
-					currmet[track].x = i;
-					currmet[track].y = j;
-					continue;
-				}
-				if (hre.search(infile.token(i, j), R"(^\*MM[\d.]+)")) {
-					currtempo[track].x = i;
-					currtempo[track].y = j;
-					continue;
-				}
-
+				states[state][track].x = i;
+				states[state][track].y = j;
 			}
 		}
 		if (infile[i].isData()) {
@@ -128720,187 +129088,26 @@ void Tool_myank::fillGlobalDefaults(HumdrumFile& infile, vector<MeasureInfo>& me
 	// store state of global music values at end of music
 	if ((currmeasure >= 0) && (currmeasure < (int)inmap.size())
 			&& (inmap[currmeasure] >= 0)) {
-		measurein[inmap[currmeasure]].eclef    = currclef;
-		measurein[inmap[currmeasure]].ekeysig  = currkeysig;
-		measurein[inmap[currmeasure]].ekey     = currkey;
-		measurein[inmap[currmeasure]].etimesig = currtimesig;
-		measurein[inmap[currmeasure]].emet     = currmet;
-		measurein[inmap[currmeasure]].etempo   = currtempo;
+		measurein[inmap[currmeasure]].estates = states;
 	}
 
 	// go through the measure list and clean up start/end states
-	for (i=0; i<(int)measurein.size()-2; i++) {
-
-		if (measurein[i].sclef.size() == 0) {
-			measurein[i].sclef.resize(tracks+1);
-			fill(measurein[i].sclef.begin(), measurein[i].sclef.end(), undefMyCoord);
-		}
-		if (measurein[i].eclef.size() == 0) {
-			measurein[i].eclef.resize(tracks+1);
-			fill(measurein[i].eclef.begin(), measurein[i].eclef.end(), undefMyCoord);
-		}
-		if (measurein[i+1].sclef.size() == 0) {
-			measurein[i+1].sclef.resize(tracks+1);
-			fill(measurein[i+1].sclef.begin(), measurein[i+1].sclef.end(), undefMyCoord);
-		}
-		if (measurein[i+1].eclef.size() == 0) {
-			measurein[i+1].eclef.resize(tracks+1);
-			fill(measurein[i+1].eclef.begin(), measurein[i+1].eclef.end(), undefMyCoord);
-		}
-		for (j=1; j<(int)measurein[i].sclef.size(); j++) {
-			if (!measurein[i].eclef[j].isValid()) {
-				if (measurein[i].sclef[j].isValid()) {
-					measurein[i].eclef[j] = measurein[i].sclef[j];
-				}
-			}
-			if (!measurein[i+1].sclef[j].isValid()) {
-				if (measurein[i].eclef[j].isValid()) {
-					measurein[i+1].sclef[j] = measurein[i].eclef[j];
-				}
+	vector<vector<MyCoord>> undefined(m_stateRegexes.size(), vector<MyCoord>(tracks+1));
+	for (int i=0; i<(int)measurein.size()-2; i++) {
+		MeasureInfo& current = measurein[i];
+		MeasureInfo& next = measurein[i+1];
+		for (auto* measurestates : {&current.sstates, &current.estates, &next.sstates, &next.estates}) {
+			if (measurestates->empty()) {
+				*measurestates = undefined;
 			}
 		}
-
-		if (measurein[i].skeysig.size() == 0) {
-			measurein[i].skeysig.resize(tracks+1);
-			fill(measurein[i].skeysig.begin(), measurein[i].skeysig.end(), undefMyCoord);
-		}
-		if (measurein[i].ekeysig.size() == 0) {
-			measurein[i].ekeysig.resize(tracks+1);
-			fill(measurein[i].ekeysig.begin(), measurein[i].ekeysig.end(), undefMyCoord);
-		}
-		if (measurein[i+1].skeysig.size() == 0) {
-			measurein[i+1].skeysig.resize(tracks+1);
-			fill(measurein[i+1].skeysig.begin(), measurein[i+1].skeysig.end(), undefMyCoord);
-		}
-		if (measurein[i+1].ekeysig.size() == 0) {
-			measurein[i+1].ekeysig.resize(tracks+1);
-			fill(measurein[i+1].ekeysig.begin(), measurein[i+1].ekeysig.end(), undefMyCoord);
-		}
-		for (j=1; j<(int)measurein[i].skeysig.size(); j++) {
-			if (!measurein[i].ekeysig[j].isValid()) {
-				if (measurein[i].skeysig[j].isValid()) {
-					measurein[i].ekeysig[j] = measurein[i].skeysig[j];
+		for (int state=0; state<(int)m_stateRegexes.size(); state++) {
+			for (int track=1; track<=tracks; track++) {
+				if (!current.estates[state][track].isValid()) {
+					current.estates[state][track] = current.sstates[state][track];
 				}
-			}
-			if (!measurein[i+1].skeysig[j].isValid()) {
-				if (measurein[i].ekeysig[j].isValid()) {
-					measurein[i+1].skeysig[j] = measurein[i].ekeysig[j];
-				}
-			}
-		}
-
-		if (measurein[i].skey.size() == 0) {
-			measurein[i].skey.resize(tracks+1);
-			fill(measurein[i].skey.begin(), measurein[i].skey.end(), undefMyCoord);
-		}
-		if (measurein[i].ekey.size() == 0) {
-			measurein[i].ekey.resize(tracks+1);
-			fill(measurein[i].ekey.begin(), measurein[i].ekey.end(), undefMyCoord);
-		}
-		if (measurein[i+1].skey.size() == 0) {
-			measurein[i+1].skey.resize(tracks+1);
-			fill(measurein[i+1].skey.begin(), measurein[i+1].skey.end(), undefMyCoord);
-		}
-		if (measurein[i+1].ekey.size() == 0) {
-			measurein[i+1].ekey.resize(tracks+1);
-			fill(measurein[i+1].ekey.begin(), measurein[i+1].ekey.end(), undefMyCoord);
-		}
-		for (j=1; j<(int)measurein[i].skey.size(); j++) {
-			if (!measurein[i].ekey[j].isValid()) {
-				if (measurein[i].skey[j].isValid()) {
-					measurein[i].ekey[j] = measurein[i].skey[j];
-				}
-			}
-			if (!measurein[i+1].skey[j].isValid()) {
-				if (measurein[i].ekey[j].isValid()) {
-					measurein[i+1].skey[j] = measurein[i].ekey[j];
-				}
-			}
-		}
-
-		if (measurein[i].stimesig.size() == 0) {
-			measurein[i].stimesig.resize(tracks+1);
-			fill(measurein[i].stimesig.begin(), measurein[i].stimesig.end(), undefMyCoord);
-		}
-		if (measurein[i].etimesig.size() == 0) {
-			measurein[i].etimesig.resize(tracks+1);
-			fill(measurein[i].etimesig.begin(), measurein[i].etimesig.end(), undefMyCoord);
-		}
-		if (measurein[i+1].stimesig.size() == 0) {
-			measurein[i+1].stimesig.resize(tracks+1);
-			fill(measurein[i+1].stimesig.begin(), measurein[i+1].stimesig.end(), undefMyCoord);
-		}
-		if (measurein[i+1].etimesig.size() == 0) {
-			measurein[i+1].etimesig.resize(tracks+1);
-			fill(measurein[i+1].etimesig.begin(), measurein[i+1].etimesig.end(), undefMyCoord);
-		}
-		for (j=1; j<(int)measurein[i].stimesig.size(); j++) {
-			if (!measurein[i].etimesig[j].isValid()) {
-				if (measurein[i].stimesig[j].isValid()) {
-					measurein[i].etimesig[j] = measurein[i].stimesig[j];
-				}
-			}
-			if (!measurein[i+1].stimesig[j].isValid()) {
-				if (measurein[i].etimesig[j].isValid()) {
-					measurein[i+1].stimesig[j] = measurein[i].etimesig[j];
-				}
-			}
-		}
-
-		if (measurein[i].smet.size() == 0) {
-			measurein[i].smet.resize(tracks+1);
-			fill(measurein[i].smet.begin(), measurein[i].smet.end(), undefMyCoord);
-		}
-		if (measurein[i].emet.size() == 0) {
-			measurein[i].emet.resize(tracks+1);
-			fill(measurein[i].emet.begin(), measurein[i].emet.end(), undefMyCoord);
-		}
-		if (measurein[i+1].smet.size() == 0) {
-			measurein[i+1].smet.resize(tracks+1);
-			fill(measurein[i+1].smet.begin(), measurein[i+1].smet.end(), undefMyCoord);
-		}
-		if (measurein[i+1].emet.size() == 0) {
-			measurein[i+1].emet.resize(tracks+1);
-			fill(measurein[i+1].emet.begin(), measurein[i+1].emet.end(), undefMyCoord);
-		}
-		for (j=1; j<(int)measurein[i].smet.size(); j++) {
-			if (!measurein[i].emet[j].isValid()) {
-				if (measurein[i].smet[j].isValid()) {
-					measurein[i].emet[j] = measurein[i].smet[j];
-				}
-			}
-			if (!measurein[i+1].smet[j].isValid()) {
-				if (measurein[i].emet[j].isValid()) {
-					measurein[i+1].smet[j] = measurein[i].emet[j];
-				}
-			}
-		}
-
-		if (measurein[i].stempo.size() == 0) {
-			measurein[i].stempo.resize(tracks+1);
-			fill(measurein[i].stempo.begin(), measurein[i].stempo.end(), undefMyCoord);
-		}
-		if (measurein[i].etempo.size() == 0) {
-			measurein[i].etempo.resize(tracks+1);
-			fill(measurein[i].etempo.begin(), measurein[i].etempo.end(), undefMyCoord);
-		}
-		if (measurein[i+1].stempo.size() == 0) {
-			measurein[i+1].stempo.resize(tracks+1);
-			fill(measurein[i+1].stempo.begin(), measurein[i+1].stempo.end(), undefMyCoord);
-		}
-		if (measurein[i+1].etempo.size() == 0) {
-			measurein[i+1].etempo.resize(tracks+1);
-			fill(measurein[i+1].etempo.begin(), measurein[i+1].etempo.end(), undefMyCoord);
-		}
-		for (j=1; j<(int)measurein[i].stempo.size(); j++) {
-			if (!measurein[i].etempo[j].isValid()) {
-				if (measurein[i].stempo[j].isValid()) {
-					measurein[i].etempo[j] = measurein[i].stempo[j];
-				}
-			}
-			if (!measurein[i+1].stempo[j].isValid()) {
-				if (measurein[i].etempo[j].isValid()) {
-					measurein[i+1].stempo[j] = measurein[i].etempo[j];
+				if (!next.sstates[state][track].isValid()) {
+					next.sstates[state][track] = current.estates[state][track];
 				}
 			}
 		}
@@ -128974,19 +129181,8 @@ void Tool_myank::processFieldEntry(vector<MeasureInfo>& field,
 					current.start = inmeasures[inmap[i]].start;
 					current.stop = inmeasures[inmap[i]].stop;
 
-					current.sclef    = inmeasures[inmap[i]].sclef;
-					current.skeysig  = inmeasures[inmap[i]].skeysig;
-					current.skey     = inmeasures[inmap[i]].skey;
-					current.stimesig = inmeasures[inmap[i]].stimesig;
-					current.smet     = inmeasures[inmap[i]].smet;
-					current.stempo   = inmeasures[inmap[i]].stempo;
-
-					current.eclef    = inmeasures[inmap[i]].eclef;
-					current.ekeysig  = inmeasures[inmap[i]].ekeysig;
-					current.ekey     = inmeasures[inmap[i]].ekey;
-					current.etimesig = inmeasures[inmap[i]].etimesig;
-					current.emet     = inmeasures[inmap[i]].emet;
-					current.etempo   = inmeasures[inmap[i]].etempo;
+					current.sstates = inmeasures[inmap[i]].sstates;
+					current.estates = inmeasures[inmap[i]].estates;
 
 					field.push_back(current);
 				}
@@ -129001,19 +129197,8 @@ void Tool_myank::processFieldEntry(vector<MeasureInfo>& field,
 					current.start = inmeasures[inmap[i]].start;
 					current.stop = inmeasures[inmap[i]].stop;
 
-					current.sclef    = inmeasures[inmap[i]].sclef;
-					current.skeysig  = inmeasures[inmap[i]].skeysig;
-					current.skey     = inmeasures[inmap[i]].skey;
-					current.stimesig = inmeasures[inmap[i]].stimesig;
-					current.smet     = inmeasures[inmap[i]].smet;
-					current.stempo   = inmeasures[inmap[i]].stempo;
-
-					current.eclef    = inmeasures[inmap[i]].eclef;
-					current.ekeysig  = inmeasures[inmap[i]].ekeysig;
-					current.ekey     = inmeasures[inmap[i]].ekey;
-					current.etimesig = inmeasures[inmap[i]].etimesig;
-					current.emet     = inmeasures[inmap[i]].emet;
-					current.etempo   = inmeasures[inmap[i]].etempo;
+					current.sstates = inmeasures[inmap[i]].sstates;
+					current.estates = inmeasures[inmap[i]].estates;
 
 					field.push_back(current);
 				}
@@ -129037,19 +129222,8 @@ void Tool_myank::processFieldEntry(vector<MeasureInfo>& field,
 			current.start = inmeasures[inmap[value]].start;
 			current.stop = inmeasures[inmap[value]].stop;
 
-			current.sclef    = inmeasures[inmap[value]].sclef;
-			current.skeysig  = inmeasures[inmap[value]].skeysig;
-			current.skey     = inmeasures[inmap[value]].skey;
-			current.stimesig = inmeasures[inmap[value]].stimesig;
-			current.smet     = inmeasures[inmap[value]].smet;
-			current.stempo   = inmeasures[inmap[value]].stempo;
-
-			current.eclef    = inmeasures[inmap[value]].eclef;
-			current.ekeysig  = inmeasures[inmap[value]].ekeysig;
-			current.ekey     = inmeasures[inmap[value]].ekey;
-			current.etimesig = inmeasures[inmap[value]].etimesig;
-			current.emet     = inmeasures[inmap[value]].emet;
-			current.etempo   = inmeasures[inmap[value]].etempo;
+			current.sstates = inmeasures[inmap[value]].sstates;
+			current.estates = inmeasures[inmap[value]].estates;
 
 			field.push_back(current);
 		}
@@ -129126,6 +129300,227 @@ void Tool_myank::example(void) {
 void Tool_myank::usage(const string& ommand) {
 
 }
+
+
+
+//////////////////////////////
+//
+// Tool_notemark::Tool_notemark -- Set the recognized options for the tool.
+//
+
+Tool_notemark::Tool_notemark(void) {
+	define("k|kern-tracks=s",      "process only the specified kern spines");
+	define("s|spine-tracks=s",     "process only the specified spines");
+	define("l|lines|line-range=s", "line numbers range to yank (e.g. 40-50)");
+	define("signifier=s",          "signifier to mark the notes (default: @)");
+	define("color=s",              "color for marked notes (default: #ef4444)");
+
+}
+
+
+
+//////////////////////////////
+//
+// Tool_notemark::run -- Do the main work of the tool.
+//
+
+bool Tool_notemark::run(HumdrumFileSet &infiles) {
+	bool status = true;
+	for (int i = 0; i < infiles.getCount(); i++) {
+		status &= run(infiles[i]);
+	}
+	return status;
+}
+
+bool Tool_notemark::run(const string &indata, ostream &out) {
+	HumdrumFile infile(indata);
+	bool status = run(infile);
+	if (hasAnyText()) {
+		getAllText(out);
+	} else {
+		out << infile;
+	}
+	return status;
+}
+
+bool Tool_notemark::run(HumdrumFile &infile, ostream &out) {
+	bool status = run(infile);
+	if (hasAnyText()) {
+		getAllText(out);
+	} else {
+		out << infile;
+	}
+	return status;
+}
+
+bool Tool_notemark::run(HumdrumFile &infile) {
+	initialize();
+	processFile(infile);
+	infile.createLinesFromTokens();
+	return true;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_notemark::initialize --
+//
+
+void Tool_notemark::initialize(void) {
+	m_kernTracks = getString("kern-tracks");
+	m_spineTracks = getString("spine-tracks");
+	m_lineRange = getString("lines");
+	m_signifier = getBoolean("signifier") ? getString("signifier") : "@";
+	m_color = getBoolean("color") ? getString("color") : "#ef4444";
+}
+
+
+
+//////////////////////////////
+//
+// Tool_notemark::processFile --
+//
+
+void Tool_notemark::processFile(HumdrumFile& infile) {
+
+	std::vector<int> selectedSpineIndices = setupSpineInfo(infile);
+
+	bool hasMarkers = false;
+
+	if (getBoolean("lines")) {
+		int startLineNumber = getStartLineNumber();
+		int endLineNumber = getEndLineNumber();
+		if ((startLineNumber > endLineNumber) || (endLineNumber > infile.getLineCount())) {
+			// Disallow when end line number is bigger then line count or when
+			// start line number greather than end line number
+			return;
+		}
+
+		for (int i = startLineNumber; i <= endLineNumber; i++) {
+			HLp line = infile.getLine(i-1);
+			if (line->isData()) {
+				vector<HTp> tokens;
+				line->getTokens(tokens);
+				for (HTp& token : tokens) {
+					HTp resolvedToken = token->resolveNull();
+					if (resolvedToken->isNonNullData()) {
+						if (std::find(selectedSpineIndices.begin(), selectedSpineIndices.end(), resolvedToken->getSpineIndex()) != selectedSpineIndices.end() || selectedSpineIndices.size() == 0) {
+							std::string tokenText = resolvedToken->getText();
+							if (m_signifier.size() > tokenText.size() || tokenText.compare(tokenText.size() - m_signifier.size(), m_signifier.size(), m_signifier) != 0) {
+								resolvedToken->resolveNull()->setText(tokenText + m_signifier);
+								hasMarkers = true;
+							}
+						}
+					}
+				}
+				line->createLineFromTokens();
+			}
+		}
+	}
+
+	infile.createLinesFromTokens();
+
+	if (hasMarkers) {
+		infile.appendLine("!!!RDF**kern: " + m_signifier + " = marked note color=\"" + m_color + "\"");
+	}
+
+	m_humdrum_text << infile;
+
+}
+
+
+
+////////////////////////
+//
+// Tool_notemark::getStartLineNumber -- Get start line number from --lines
+//
+
+int Tool_notemark::getStartLineNumber(void) {
+	HumRegex hre;
+	if (hre.search(m_lineRange, "^(\\d+)\\-(\\d+)$")) {
+		return hre.getMatchInt(1);
+	}
+	if (hre.search(m_lineRange, "^(\\d+)$")) {
+		return hre.getMatchInt(1);
+	}
+	return -1;
+}
+
+
+
+////////////////////////
+//
+// Tool_notemark::getEndLineNumber -- Get end line number from --lines
+//
+
+int Tool_notemark::getEndLineNumber(void) {
+	HumRegex hre;
+	if (hre.search(m_lineRange, "^(\\d+)\\-(\\d+)$")) {
+		return hre.getMatchInt(2);
+	}
+	if (hre.search(m_lineRange, "^(\\d+)$")) {
+		return hre.getMatchInt(1);
+	}
+	return -1;
+}
+
+
+
+//////////////////////////////
+//
+// Tool_notemark::setupSpineInfo --
+//
+
+std::vector<int> Tool_notemark::setupSpineInfo(HumdrumFile& infile) {
+
+	infile.getKernSpineStartList(m_kernSpines);
+
+	m_selectedKernSpines.clear();
+
+	if (!m_kernTracks.empty()) {
+		vector<int> tracks = Convert::extractIntegerList(m_kernTracks, (int)m_kernSpines.size());
+		// don't allow out-of-sequence values for the tracks list:
+		sort(tracks.begin(),tracks.end());
+		tracks.erase(unique(tracks.begin(), tracks.end()), tracks.end());
+		for (int i=0; i<(int)tracks.size(); i++) {
+			int index = tracks.at(i) - 1;
+			if ((index < 0) || (index > (int)m_kernSpines.size() - 1)) {
+				continue;
+			}
+			m_selectedKernSpines.push_back(m_kernSpines.at(index));
+		}
+	} else if (!m_spineTracks.empty()) {
+		int maxTrack = infile.getMaxTrack();
+		vector<int> tracks = Convert::extractIntegerList(m_spineTracks, maxTrack);
+		sort(tracks.begin(),tracks.end());
+		tracks.erase(unique(tracks.begin(), tracks.end()), tracks.end());
+		for (int i=0; i<(int)tracks.size(); i++) {
+			int track = tracks.at(i);
+			if ((track < 1) || (track > maxTrack)) {
+				continue;
+			}
+			for (int j=0; j<(int)m_kernSpines.size(); j++) {
+				int ktrack = m_kernSpines.at(j)->getTrack();
+				if (ktrack == track) {
+					m_selectedKernSpines.push_back(m_kernSpines.at(j));
+				}
+			}
+		}
+	} else {
+		// analyzing all **kern tracks
+		m_selectedKernSpines = m_kernSpines;
+	}
+
+ 	std::vector<int> spineIndices(m_selectedKernSpines.size());
+	std::transform(m_selectedKernSpines.begin(), m_selectedKernSpines.end(), spineIndices.begin(),
+        [](const HTp token) {
+            return token->getSpineIndex();
+        });
+
+	return spineIndices;
+}
+
 
 
 
@@ -149794,7 +150189,7 @@ int Tool_textract::detectGenreLineCount(HumdrumFile& infile) {
 		}
 		// Match the value right after the colon.
 		bool isSonnet = regex_search(line.begin() + key.size(), line.end(),
-				sonetto, regex_constants::match_continuous);
+				sonetto, std::regex_constants::match_continuous);
 		return isSonnet ? 14 : 0;
 	}
 	return 0;

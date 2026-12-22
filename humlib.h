@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Sun Dec 20 21:30:34 UTC 2026
+// Last Modified: Tue Dec 22 20:24:27 UTC 2026
 // Filename:      min/humlib.h
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.h
 // Syntax:        C++11
@@ -1977,6 +1977,8 @@ class HumFileAnalysis {
 
 			m_barlines_analyzed  = false;
 			m_barlines_different = false;
+
+			m_metweight_analyzed = false;
 		}
 
 		// m_structure_analyzed: Used to keep track of whether or not
@@ -2018,6 +2020,10 @@ class HumFileAnalysis {
 		// any barlines that are not all of the same at the same
 		// times.
 		bool m_barlines_different = false;
+
+		// m_metweight_analyzed: Used to keep track of whether or not
+		// metric weights have been analyzed yet.
+		bool m_metweight_analyzed = false;
 };
 
 bool sortTokenPairsByLineIndex(const TokenPair& a, const TokenPair& b);
@@ -2578,6 +2584,9 @@ class HumdrumFileContent : public HumdrumFileStructure {
 		void  getTimeSigs                 (std::vector<std::pair<int, HumNum> >& output,
 		                                   int track = 0);
 
+		// in HumdrumFileContent-metweight.cpp
+		void   analyzeMetWeight           (void);
+
 		template <class DATATYPE>
 		bool   prependDataSpine           (std::vector<DATATYPE> data,
 		                                   const std::string& null = ".",
@@ -2619,6 +2628,12 @@ class HumdrumFileContent : public HumdrumFileStructure {
 		bool   hasDataStraddle            (int line);
 
 	protected:
+
+		// in HumdrumFileContent-metweight.cpp
+		std::string getMetWeight          (HTp token);
+		std::string getMetWeight          (int top, int bot, HumNum position);
+		bool   getMeterPosition           (HTp token, int& top, int& bot,
+		                                   HumNum& position);
 
 		bool   analyzeKernPhrasings       (HTp spinestart,
 		                                   std::vector<HTp>& linkstarts,
@@ -3001,14 +3016,16 @@ bool HumdrumFileContent::insertDataSpineAfter(int prevtrack,
 			insertionField = j;
 			break;
 		}
-		insertionField++;
 		if (insertionField < 0) {
-			return false;
+			// The spine does not exist on this line.
+			continue;
 		}
+		bool terminatorQ = *line->token(insertionField) == "*-";
+		insertionField++;
 
 		if (line->isExclusive()) {
 			line->insertToken(insertionField, ex);
-		} else if (line->isTerminator()) {
+		} else if (terminatorQ) {
 			line->insertToken(insertionField, "*-");
 		} else if (line->isInterpretation()) {
 			line->insertToken(insertionField, "*");
@@ -5749,6 +5766,22 @@ int main(int argc, char** argv) {                                          \
 	bool status = true;                                                     \
 	while (instream.readSingleSegment(infiles)) {                           \
 		status &= interface.run(infiles);                                    \
+		if (interface.hasWarning()) {                                       \
+			interface.getWarning(std::cerr);                                \
+		}                                                                   \
+		if (interface.hasAnyText()) {                                       \
+		   interface.getAllText(std::cout);                                 \
+		}                                                                   \
+		if (interface.hasError()) {                                         \
+			interface.getError(std::cerr);                                  \
+	        return -1;                                                      \
+		}                                                                   \
+		if (!interface.hasAnyText()) {                                      \
+			for (int i=0; i<infiles.getCount(); i++) {                      \
+				cout << infiles[i];                                         \
+			}                                                               \
+		}                                                                   \
+		interface.clearOutput();                                            \
 	}                                                                       \
 	interface.finally();                                                    \
 	if (interface.hasWarning()) {                                           \
@@ -5760,11 +5793,6 @@ int main(int argc, char** argv) {                                          \
 	if (interface.hasError()) {                                             \
 		interface.getError(std::cerr);                                       \
         return -1;                                                         \
-	}                                                                       \
-	if (!interface.hasAnyText()) {                                          \
-		for (int i=0; i<infiles.getCount(); i++) {                           \
-			cout << infiles[i];                                               \
-		}                                                                    \
 	}                                                                       \
 	interface.clearOutput();                                                \
 	return !status;                                                         \
@@ -9536,6 +9564,28 @@ class Tool_kernview : public HumTool {
 };
 
 
+class Tool_lnnr : public HumTool {
+
+	public:
+		     Tool_lnnr (void);
+		     ~Tool_lnnr() {};
+
+		bool run       (HumdrumFileSet& infiles);
+		bool run       (HumdrumFile& infile);
+		bool run       (const string& indata, ostream& out);
+		bool run       (HumdrumFile& infile, ostream& out);
+
+	protected:
+		void           initialize  (void);
+        void           processFile (HumdrumFile& infile);
+		vector<string> getTrackData(HumdrumFile& infile);
+
+	private:
+		bool m_indexQ   = false;
+		bool m_prependQ = false;
+};
+
+
 class mei_staffDef {
 	public:
 		HumNum timestamp;
@@ -10074,6 +10124,71 @@ class Tool_metpos : public HumTool {
 
 		// Metric position printed for each line (0 for none).
 		std::vector<int> m_lineValues;
+};
+
+
+class Tool_metweight : public HumTool {
+
+	public:
+		     Tool_metweight  (void);
+		     ~Tool_metweight () {};
+
+		bool run     (HumdrumFileSet& infiles);
+		bool run     (HumdrumFile& infile);
+		bool run     (const std::string& indata, std::ostream& out);
+		bool run     (HumdrumFile& infile, std::ostream& out);
+
+	protected:
+		void        initialize       (void);
+		void        processFile      (HumdrumFile& infile);
+		void        addCompositeSpine(HumdrumFile& infile);
+		void        getVoices        (std::vector<HTp>& voices, HumdrumFile& infile);
+		void        fillVoiceResults (std::vector<std::vector<int>>& results,
+		                             HumdrumFile& infile,
+		                             const std::vector<HTp>& voices);
+		void        formatWeights    (std::vector<std::string>& tokens,
+		                             const std::vector<int>& weightClasses,
+		                             int format);
+		int         getTokenWeightClass(HumdrumFile& infile, int line, int track);
+		int         getTokenWeightClass(HTp token);
+		bool        isTieContinuation(HTp token);
+		std::string formatWeightClass(int weightClass, int format);
+
+		// Metric weight classes (in order from strongest to weakest):
+		enum {
+			WEIGHT_STRONG       = 1,
+			WEIGHT_HALF_STRONG  = 2,
+			WEIGHT_WEAK         = 3,
+			WEIGHT_UNCLASSIFIED = 4
+		};
+
+		// A rest without -r has no weight, but is uncolored in the **color spine:
+		enum { UNLABELED_REST = -1 };
+
+		// Token representations of a weight class (see formatWeightClass):
+		enum {
+			FORMAT_ABBREVIATION, // abbreviations: s/hs/w/u (default)
+			FORMAT_FULL,         // -f option: strong/half-strong/weak/unclassified
+			FORMAT_INTEGER,      // -i option: the weight class values 1/2/3/4
+			FORMAT_COLOR         // -c option: a color for each weight class
+		};
+
+	private:
+		bool m_fullQ      = false; // -f option: print full text labels instead of abbreviations
+		bool m_integerQ   = false; // -i option: print integer rank labels instead of abbreviations
+		bool m_cdataQ     = false; // -x option: label the spine **cdata-metweight instead of **metweight
+		bool m_aboveQ     = false; // --above option: label the spine **adata-metweight (labels above the staff)
+		bool m_nullQ      = false; // -n option: always use the null token . for unclassified positions
+		bool m_tiedQ      = false; // -t option: label secondary tied notes instead of giving them the null token .
+		bool m_sustainedQ = false; // --sustained option: label sustained notes (null tokens), implies -t
+		bool m_restsQ     = false; // -r option: label rests instead of giving them the null token .
+		bool m_compositeQ = false; // -C option: add a **kern-comp spine below the voices and label only that spine
+		bool m_colorQ     = false; // -c option: add a **color spine after each **metweight spine
+
+		std::string       m_kernTracks  = ""; // used with -k option
+		std::string       m_spineTracks = ""; // used with -s option
+		std::vector<bool> m_selectedKernSpines; // used with -k and -s option
+
 };
 
 
@@ -10890,41 +11005,8 @@ class MeasureInfo {
 	public:
 		MeasureInfo(void) { clear(); }
 		void clear(void)  { num = seg = start = stop = -1;
-			sclef.resize(0); skeysig.resize(0); skey.resize(0);
-			stimesig.resize(0); smet.resize(0); stempo.resize(0);
-			eclef.resize(0); ekeysig.resize(0); ekey.resize(0);
-			etimesig.resize(0); emet.resize(0); etempo.resize(0);
+			sstates.clear(); estates.clear();
 			file = NULL;
-		}
-		void setTrackCount(int tcount) {
-			sclef.resize(tcount+1);
-			skeysig.resize(tcount+1);
-			skey.resize(tcount+1);
-			stimesig.resize(tcount+1);
-			smet.resize(tcount+1);
-			stempo.resize(tcount+1);
-			eclef.resize(tcount+1);
-			ekeysig.resize(tcount+1);
-			ekey.resize(tcount+1);
-			etimesig.resize(tcount+1);
-			emet.resize(tcount+1);
-			etempo.resize(tcount+1);
-			int i;
-			for (i=0; i<tcount+1; i++) {
-				sclef[i].clear();
-				skeysig[i].clear();
-				skey[i].clear();
-				stimesig[i].clear();
-				smet[i].clear();
-				stempo[i].clear();
-				eclef[i].clear();
-				ekeysig[i].clear();
-				ekey[i].clear();
-				etimesig[i].clear();
-				emet[i].clear();
-				etempo[i].clear();
-			}
-			tracks = tcount;
 		}
 		int num;          // measure number
 		std::string stopStyle;  // styling for end of last measure
@@ -10932,24 +11014,11 @@ class MeasureInfo {
 		int seg;          // measure segment
 		int start;        // starting line of segment
 		int stop;         // ending line of segment
-		int tracks;       // number of primary tracks in file.
 		HumdrumFile* file;
 
-		// musical settings at start of measure
-		std::vector<MyCoord> sclef;     // starting clef of segment
-		std::vector<MyCoord> skeysig;   // starting keysig of segment
-		std::vector<MyCoord> skey;      // starting key of segment
-		std::vector<MyCoord> stimesig;  // starting timesig of segment
-		std::vector<MyCoord> smet;      // starting met of segment
-		std::vector<MyCoord> stempo;    // starting tempo of segment
-
-		// musical settings at start of measure
-		std::vector<MyCoord> eclef;     // ending clef    of segment
-		std::vector<MyCoord> ekeysig;   // ending keysig  of segment
-		std::vector<MyCoord> ekey;      // ending key     of segment
-		std::vector<MyCoord> etimesig;  // ending timesig of segment
-		std::vector<MyCoord> emet;      // ending met     of segment
-		std::vector<MyCoord> etempo;    // ending tempo   of segment
+		// [state][track]: last token of each tracked interpretation
+		std::vector<std::vector<MyCoord>> sstates; // at start of segment
+		std::vector<std::vector<MyCoord>> estates; // at end of segment
 };
 
 
@@ -10993,9 +11062,13 @@ class Tool_myank : public HumTool {
 		void      adjustGlobalInterpretations(HumdrumFile& infile, int ii,
 		                                std::vector<MeasureInfo>& outmeasures,
 		                                int index);
-		void      adjustGlobalInterpretationsStart(HumdrumFile& infile, int ii,
+		void      setStartStatesAtLine (HumdrumFile& infile,
+		                                MeasureInfo& measure, int line);
+		bool      isSpineWithKeyDesignation(HTp token);
+		int       getStateIndex        (HTp token);
+		std::string getStateChange     (HumdrumFile& infile,
 		                                std::vector<MeasureInfo>& outmeasures,
-		                                int index);
+		                                int index, int state, int track);
 		void      getMarkString        (std::ostream& out, HumdrumFile& infile);
 		void      printDoubleBarline   (HumdrumFile& infile, int line);
 		void      insertZerothMeasure  (std::vector<MeasureInfo>& measurelist,
@@ -11016,6 +11089,8 @@ class Tool_myank : public HumTool {
 		int         getBarNumberForLineNumber(int lineNumber);
 		int         getStartLineNumber (void);
 		int         getEndLineNumber   (void);
+		std::string getLineRangeFromPositions(HumdrumFile& infile, const std::string& posRange);
+		HumNum      parsePosition      (const std::string& value);
 		void        printDataLine      (HLp line, bool& startLineHandled, const std::vector<int>& lastLineResolvedTokenLineIndex, const std::vector<HumNum>& lastLineDurationsFromNoteStart);
 
 	private:
@@ -11038,11 +11113,65 @@ class Tool_myank : public HumTool {
 		std::vector<MeasureInfo> m_measureInList;  // used with -m option
 		std::vector<std::vector<MyCoord> > m_metstates;
 
-		std::string m_lineRange;              // used with -l option
+		// interpretations kept at the start of an excerpt, in output order
+		std::vector<std::string> m_stateRegexes = {
+			R"(^\*clef)",
+			R"(^\*mclef)",
+			R"(^\*oclef)",
+			R"(^\*k\[.*\])",
+			R"(^\*ok\[.*\])",
+			R"(^\*([A-Ga-g][#n-]{0,2}|[?X]):)",
+			R"(^\*M\d+/\d+)",
+			R"(^\*met\(.*\))",
+			R"(^\*mmet\(.*\))",
+			R"(^\*omet\(.*\))",
+			R"(^\*MM[\d.]+)",
+			R"(^\*MM\[)",
+			R"(^\*Trd)",
+			R"(^\*ITrd)",
+			R"(^\*rscale:)",
+			R"(^\*X?(8va|8ba|15ma|15ba)$)",
+		};
+
+		std::string m_lineRange;              // used with -l and -p options
+		bool m_lineRangeQ = false;            // used with -l and -p options
 		std::vector<int> m_barNumbersPerLine;      // used with -l option
 		bool m_hideStarting;                  // used with --hide-starting option
 		bool m_hideEnding;                    // used with --hide-ending option
 
+};
+
+
+class Tool_notemark : public HumTool {
+
+	public:
+		     Tool_notemark (void);
+		     ~Tool_notemark() {};
+
+		bool run           (HumdrumFileSet& infiles);
+		bool run           (HumdrumFile& infile);
+		bool run           (const string& indata, ostream& out);
+		bool run           (HumdrumFile& infile, ostream& out);
+
+	protected:
+		void               initialize         (void);
+        void               processFile        (HumdrumFile& infile);
+		int                getStartLineNumber (void);
+		int                getEndLineNumber   (void);
+		std::vector<int>   setupSpineInfo     (HumdrumFile& infile);
+
+	private:
+		// m_kernSpines: list of all **kern spines found in file.
+		std::vector<HTp> m_kernSpines;
+
+		// m_selectedKernSpines: list of only the **kern spines that will be analyzed.
+		std::vector<HTp> m_selectedKernSpines;
+
+		std::string m_kernTracks;  // used with -s option
+		std::string m_spineTracks; // used with -k option
+		std::string m_lineRange;   // used with -l option
+		std::string m_signifier;   // used with --signifier option
+		std::string m_color;       // used with --color option
 };
 
 
