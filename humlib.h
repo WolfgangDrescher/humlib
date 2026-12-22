@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Tue Dec 22 20:24:27 UTC 2026
+// Last Modified: Tue Dec 22 20:26:41 UTC 2026
 // Filename:      min/humlib.h
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.h
 // Syntax:        C++11
@@ -5765,7 +5765,8 @@ int main(int argc, char** argv) {                                          \
 	hum::HumdrumFileSet infiles;                                            \
 	bool status = true;                                                     \
 	while (instream.readSingleSegment(infiles)) {                           \
-		status &= interface.run(infiles);                                    \
+		bool succeeded = interface.run(infiles);                            \
+		status &= succeeded;                                                \
 		if (interface.hasWarning()) {                                       \
 			interface.getWarning(std::cerr);                                \
 		}                                                                   \
@@ -5776,7 +5777,7 @@ int main(int argc, char** argv) {                                          \
 			interface.getError(std::cerr);                                  \
 	        return -1;                                                      \
 		}                                                                   \
-		if (!interface.hasAnyText()) {                                      \
+		if (succeeded && !interface.hasAnyText()) {                         \
 			for (int i=0; i<infiles.getCount(); i++) {                      \
 				cout << infiles[i];                                         \
 			}                                                               \
