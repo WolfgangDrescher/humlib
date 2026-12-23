@@ -1,7 +1,7 @@
 //
 // Programmer:    Craig Stuart Sapp <craig@ccrma.stanford.edu>
 // Creation Date: Sat Aug  8 12:24:49 PDT 2015
-// Last Modified: Tue Dec 22 20:26:41 UTC 2026
+// Last Modified: Wed Dec 23 14:06:35 UTC 2026
 // Filename:      min/humlib.cpp
 // URL:           https://github.com/craigsapp/humlib/blob/master/min/humlib.cpp
 // Syntax:        C++11
@@ -114762,16 +114762,19 @@ void Tool_meter::analyzePickupMeasures(HTp sstart) {
 			continue;
 		}
 		// A short measure after a double or repeat barline is a pickup,
-		// unless the previous measure is short as well (endings).
+		// unless it follows a short measure it does not complete (endings).
 		HTp barline = barandtime.at(i).at(0);
 		bool isShort = bardur.at(i) < tsigdur.at(i);
 		bool afterSectionBarline = barline->isBarline() && hre.search(barline, "\\|\\||!|:\\||\\|:");
 		bool afterCompleteMeasure = (i > 0) && (bardur.at(i-1) == tsigdur.at(i-1));
-		if (isShort && afterSectionBarline && afterCompleteMeasure) {
+		bool completesSplitMeasure = (i > 0) && (bardur.at(i-1) + bardur.at(i) == tsigdur.at(i-1));
+		if (isShort && afterSectionBarline && (afterCompleteMeasure || completesSplitMeasure)) {
 			pickup.at(i) = true;
 			continue;
 		}
-		if (tsigdur.at(i) == tsigdur.at(i+1)) {
+		// The opening pickup is not the first part of a split measure.
+		bool isOpeningPickup = (i == firstmeasure);
+		if (!isOpeningPickup && (tsigdur.at(i) == tsigdur.at(i+1))) {
 			if (bardur.at(i) + bardur.at(i+1) == tsigdur.at(i)) {
 				pickup.at(i+1) = true;
 				i++;
